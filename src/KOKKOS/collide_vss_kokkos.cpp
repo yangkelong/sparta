@@ -2146,7 +2146,8 @@ void CollideVSSKokkos::operator()(TagCollideCollisionsGroup< NEARCP, GASTALLY, A
 
 template < int NEARCP, int GASTALLY, int ATOMIC_REDUCTION >
 KOKKOS_INLINE_FUNCTION
-void CollideVSSKokkos::operator()(TagCollideCollisionsGroup< NEARCP, GASTALLY, ATOMIC_REDUCTION >, const int &icell, COLLIDE_REDUCE &reduce) const {
+void CollideVSSKokkos::operator()(TagCollideCollisionsGroup< NEARCP, GASTALLY, ATOMIC_REDUCTION >, const int &cell, COLLIDE_REDUCE &reduce) const {
+  const std::size_t icell = cell;
   // once any cell has raised d_retry the whole pass is going to be rolled
   //   back and re-run, so the remaining cells should not do a full reacting
   //   pass whose results are only going to be discarded.  the other four
@@ -2701,7 +2702,8 @@ void CollideVSSKokkos::operator()(TagCollideCollisionsGroupAmbipolar< GASTALLY, 
 
 template < int GASTALLY, int ATOMIC_REDUCTION >
 KOKKOS_INLINE_FUNCTION
-void CollideVSSKokkos::operator()(TagCollideCollisionsGroupAmbipolar< GASTALLY, ATOMIC_REDUCTION >, const int &icell, COLLIDE_REDUCE &reduce) const {
+void CollideVSSKokkos::operator()(TagCollideCollisionsGroupAmbipolar< GASTALLY, ATOMIC_REDUCTION >, const int &cell, COLLIDE_REDUCE &reduce) const {
+  const std::size_t icell = cell;
   if (d_retry()) return;
 
   int np = grid_kk_copy.obj.d_cellcount[icell];
@@ -4602,7 +4604,7 @@ double CollideVSSKokkos::vibrel(int isp, double Ec) const
 ------------------------------------------------------------------------- */
 
 KOKKOS_INLINE_FUNCTION
-int CollideVSSKokkos::find_nn_group(rand_type &rand_gen, int icell, int i,
+int CollideVSSKokkos::find_nn_group(rand_type &rand_gen, std::size_t icell, int i,
                                     int ig, int jg, int ni, int nj) const
 {
   int jneigh;

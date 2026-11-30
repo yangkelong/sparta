@@ -21,6 +21,8 @@ CollideStyle(vss/kk,CollideVSSKokkos)
 #ifndef SPARTA_COLLIDE_VSS_KOKKOS_H
 #define SPARTA_COLLIDE_VSS_KOKKOS_H
 
+#include <cstddef>
+
 #include "collide_vss.h"
 #include "collide_vss_kokkos.h"
 #include "particle_kokkos.h"
@@ -269,10 +271,12 @@ class CollideVSSKokkos : public CollideVSS {
   //   index a later random draw lands on, so any deviation diverges from the
   //   host rather than merely reordering
 
-  // the group counts live in d_gcount(icell,*), so icell is all these need
+  // Use a wide cell index in group scratch views: Kokkos computes the
+  // linear offset in the common type of the indices, and the product of
+  // the cell and slot extents may exceed INT_MAX even when each fits in int.
 
   KOKKOS_INLINE_FUNCTION
-  void addgroup_kk(const int icell, const int igroup, const int pindex) const
+  void addgroup_kk(const std::size_t icell, const int igroup, const int pindex) const
   {
     const int ng = d_gcount(icell,igroup);
     d_glist(icell,igroup,ng) = pindex;
@@ -282,7 +286,7 @@ class CollideVSSKokkos : public CollideVSS {
   }
 
   KOKKOS_INLINE_FUNCTION
-  void delgroup_kk(const int icell, const int igroup, const int i) const
+  void delgroup_kk(const std::size_t icell, const int igroup, const int i) const
   {
     const int ng = d_gcount(icell,igroup);
     if (i < ng-1) {
@@ -453,7 +457,7 @@ class CollideVSSKokkos : public CollideVSS {
   void grow_group_lists();
 
   KOKKOS_INLINE_FUNCTION
-  int find_nn_group(rand_type &, int, int, int, int, int, int) const;
+  int find_nn_group(rand_type &, std::size_t, int, int, int, int, int) const;
 
   void backup();
   void restore();
