@@ -196,6 +196,10 @@ void FixEmitFaceKokkos::flatten_region()
 
 void FixEmitFaceKokkos::perform_task()
 {
+  // Sorting may have reallocated CSR storage since the last insertion.
+  // Drop the borrowed Particle image before any kernel copies this fix.
+  particle_kk_copy.reset();
+
   dt = update->dt;
   auto l_dimension = this->dimension;
   auto l_subsonic_style = this->subsonic_style;
@@ -680,7 +684,7 @@ void FixEmitFaceKokkos::subsonic_grid()
   GridKokkos* grid_kk = (GridKokkos*) grid;
   grid_kk->sync(Device,CINFO_MASK);
   d_cinfo = grid_kk->k_cinfo.view_device();
-  d_plist = grid_kk->d_plist;
+  d_plist = grid_kk->particle_list();
   d_cellcount = grid_kk->d_cellcount;
 
   k_tasks.sync_device();

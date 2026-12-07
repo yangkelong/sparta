@@ -22,6 +22,7 @@ FixStyle(temp/rescale/kk,FixTempRescaleKokkos)
 #define SPARTA_FIX_TEMP_RESCALE_KOKKOS_H
 
 #include "fix_temp_rescale.h"
+#include "cell_particle_list_kokkos.h"
 #include "kokkos_type.h"
 
 namespace SPARTA_NS {
@@ -71,7 +72,7 @@ class FixTempRescaleKokkos : public FixTempRescale {
   t_species_1d d_species;
 
   DAT::t_int_1d d_cellcount;
-  DAT::t_int_2d d_plist;
+  CellParticleListKokkos d_plist;
   t_cell_1d d_cells;
 
   void end_of_step_no_average(double);

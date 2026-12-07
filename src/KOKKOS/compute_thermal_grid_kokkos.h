@@ -22,6 +22,7 @@ ComputeStyle(thermal/grid/kk,ComputeThermalGridKokkos)
 #define SPARTA_COMPUTE_THERMAL_GRID_KOKKOS_H
 
 #include "compute_thermal_grid.h"
+#include "cell_particle_list_kokkos.h"
 #include "kokkos_base.h"
 #include "kokkos_type.h"
 
@@ -73,7 +74,7 @@ class ComputeThermalGridKokkos : public ComputeThermalGrid, public KokkosBase {
   DAT::t_int_2d d_s2g;
 
   DAT::t_int_1d d_cellcount;
-  DAT::t_int_2d d_plist;
+  CellParticleListKokkos d_plist;
 
   int nstride,nsample,n,tflag;
   double prefactor;

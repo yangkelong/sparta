@@ -529,6 +529,8 @@ bigint GridKokkos::memory_usage()
 
   bytes += MemKK::memory_usage(d_cellcount);
   bytes += MemKK::memory_usage(d_plist);
+  bytes += MemKK::memory_usage(d_plist_offsets);
+  bytes += MemKK::memory_usage(d_plist_ids);
   bytes += MemKK::memory_usage(d_halo_index);
 
   return bytes;

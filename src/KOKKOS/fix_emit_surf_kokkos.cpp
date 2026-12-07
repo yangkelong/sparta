@@ -324,6 +324,10 @@ void FixEmitSurfKokkos::flatten_region()
 
 void FixEmitSurfKokkos::perform_task()
 {
+  // Sorting may have reallocated CSR storage since the last insertion.
+  // Drop the borrowed Particle image before any kernel copies this fix.
+  particle_kk_copy.reset();
+
   dt = update->dt;
 
   // if subsonic, re-compute particle inflow counts for each task
@@ -1008,7 +1012,7 @@ void FixEmitSurfKokkos::subsonic_grid()
   GridKokkos* grid_kk = (GridKokkos*) grid;
   grid_kk->sync(Device,CINFO_MASK);
   d_cinfo = grid_kk->k_cinfo.view_device();
-  d_plist = grid_kk->d_plist;
+  d_plist = grid_kk->particle_list();
   d_cellcount = grid_kk->d_cellcount;
 
   SurfKokkos* surf_kk = (SurfKokkos*) surf;
@@ -1222,7 +1226,7 @@ void FixEmitSurfKokkos::mflow_grid()
   GridKokkos* grid_kk = (GridKokkos*) grid;
   grid_kk->sync(Device,CINFO_MASK);
   d_cinfo = grid_kk->k_cinfo.view_device();
-  d_plist = grid_kk->d_plist;
+  d_plist = grid_kk->particle_list();
   d_cellcount = grid_kk->d_cellcount;
 
   SurfKokkos* surf_kk = (SurfKokkos*) surf;

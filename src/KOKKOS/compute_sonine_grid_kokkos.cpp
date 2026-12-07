@@ -101,7 +101,7 @@ void ComputeSonineGridKokkos::compute_per_grid_kokkos()
 
   GridKokkos* grid_kk = (GridKokkos*) grid;
   d_cellcount = grid_kk->d_cellcount;
-  d_plist = grid_kk->d_plist;
+  d_plist = grid_kk->particle_list();
   grid_kk->sync(Device,CINFO_MASK);
   d_cinfo = grid_kk->k_cinfo.view_device();
   d_s2g = particle_kk->k_species2group.view_device();

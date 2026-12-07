@@ -17,19 +17,11 @@
 
 #include "grid.h"
 #include "kokkos_type.h"
+#include "cell_particle_list_kokkos.h"
 #include <Kokkos_UnorderedMap.hpp>
 #include <cstddef>
 
 namespace SPARTA_NS {
-
-// Kokkos uses the common argument type for the linear offset. A cell and
-// its slot each fit in int, but the cell-by-slot particle list can exceed it.
-KOKKOS_INLINE_FUNCTION
-int &cell_particle(const ArrayTypes<DeviceType>::t_int_2d &plist,
-                   std::size_t cell, int slot)
-{
-  return plist(cell,slot);
-}
 
 class GridKokkos : public Grid {
  public:
@@ -187,6 +179,13 @@ class GridKokkos : public Grid {
 
   DAT::t_int_1d d_cellcount;
   DAT::t_int_2d d_plist;
+  Kokkos::View<std::size_t*,DeviceType> d_plist_offsets;
+  DAT::t_int_1d d_plist_ids;
+
+  CellParticleListKokkos particle_list() const
+  {
+    return {d_plist,d_plist_offsets,d_plist_ids};
+  }
 
   // hash for all cell IDs (owned,ghost,parent).  The _d postfix refers to the
   // fact that this hash lives on "device"

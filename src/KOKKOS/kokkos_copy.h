@@ -74,6 +74,16 @@ class KKCopy {
     obj.copy = 1;
   }
 
+  // Discard a borrowed image before its source can be used again after a
+  // style change. The image's View counts were never incremented: restore
+  // pristine bytes without running their destructors, retaining the snapshot
+  // for subsequent copy() calls and final destruction.
+  void reset() {
+    if (ptr_temp == NULL) return;
+    memcpy((void*)&obj,ptr_temp,sizeof(ClassStyle));
+    obj.copy = 1;
+  }
+
  private:
   void* ptr_temp;
 

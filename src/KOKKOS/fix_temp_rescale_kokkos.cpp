@@ -73,7 +73,7 @@ void FixTempRescaleKokkos::end_of_step_no_average(double t_target_in)
 
   GridKokkos* grid_kk = (GridKokkos*) grid;
   d_cellcount = grid_kk->d_cellcount;
-  d_plist = grid_kk->d_plist;
+  d_plist = grid_kk->particle_list();
 
   int nglocal = grid->nlocal;
 
@@ -173,7 +173,7 @@ void FixTempRescaleKokkos::end_of_step_average(double t_target_in)
 
   GridKokkos* grid_kk = (GridKokkos*) grid;
   d_cellcount = grid_kk->d_cellcount;
-  d_plist = grid_kk->d_plist;
+  d_plist = grid_kk->particle_list();
   d_cells = grid_kk->k_cells.view_device();
   grid_kk->sync(Device,CELL_MASK);
 

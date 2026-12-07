@@ -18,6 +18,7 @@
 #include "stdio.h"
 #include "particle.h"
 #include "kokkos_type.h"
+#include "cell_particle_list_kokkos.h"
 #include "Kokkos_Random.hpp"
 #include "rand_pool_wrap.h"
 
@@ -57,6 +58,8 @@ class ParticleKokkos : public Particle {
   void compress_migrate(int, int *) override;
 #endif
   void sort_kokkos();
+  // Public because NVCC requires public enclosing methods for device lambdas.
+  void sort_csr(int);
   void grow(int) override;
   void grow_species() override;
   void pre_weight() override;
@@ -185,6 +188,8 @@ class ParticleKokkos : public Particle {
   double boltz;
 
   DAT::t_int_2d d_plist;
+  CellParticleListKokkos d_particle_list;
+  DAT::t_int_1d d_csr_cursor;
   DAT::t_int_1d d_cellcount;
 
   DAT::t_int_2d_lr d_lists;
