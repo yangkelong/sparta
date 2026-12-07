@@ -511,9 +511,9 @@ void ParticleKokkos::operator()(TagCopyParticleReorderDestinations, const int ic
   //  (location in d_particles where particle is moving)
   for (int j = 0; j < d_cellcount[icell]; j++) {
     if (final) {
-      const int iparticle = d_plist(icell,j);
+      const int iparticle = cell_particle(d_plist,icell,j);
       d_particles[iparticle].icell = m_fill;
-      d_plist(icell,j) = m_fill; // the new plist after reordering
+      cell_particle(d_plist,icell,j) = m_fill; // the new plist after reordering
     }
     m_fill++;
   }
@@ -571,7 +571,7 @@ KOKKOS_INLINE_FUNCTION
 void ParticleKokkos::operator()(TagSetIcellFromPlist, const int &icell) const
 {
   for (int j = 0; j < d_cellcount[icell]; j++) {
-    const int iparticle = d_plist(icell,j);
+    const int iparticle = cell_particle(d_plist,icell,j);
     d_particles[iparticle].icell = icell;
   }
 }
@@ -592,7 +592,7 @@ void ParticleKokkos::operator()(TagParticleSort<NEED_ATOMICS,REORDER_FLAG>, cons
   if (j >= int(d_plist.extent(1)))
     d_resize() = MAX(d_resize(),j+1);
   else {
-    d_plist(icell,j) = i;
+    cell_particle(d_plist,icell,j) = i;
 
     if (REORDER_FLAG)
       d_offsets_part[i] = j;
@@ -604,7 +604,7 @@ void ParticleKokkos::operator()(TagParticleReorder_COPYPARTICLELIST1, const int 
 {
   if (final) {
     for (int j = 0; j < d_cellcount[icell]; j++) {
-      const int iparticle = d_plist(icell,j);
+      const int iparticle = cell_particle(d_plist,icell,j);
       d_sorted_id[m_fill++] = iparticle;
     }
   } else
@@ -619,7 +619,7 @@ void ParticleKokkos::operator()(TagParticleReorder_COPYPARTICLELIST2, const int 
   d_sorted[offset] = particle_i;
   const int icell = particle_i.icell;
   const int j = d_offsets_part[iparticle];
-  d_plist(icell,j) = offset;
+  cell_particle(d_plist,icell,j) = offset;
 }
 
 /* ----------------------------------------------------------------------

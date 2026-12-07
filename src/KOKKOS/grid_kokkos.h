@@ -18,8 +18,18 @@
 #include "grid.h"
 #include "kokkos_type.h"
 #include <Kokkos_UnorderedMap.hpp>
+#include <cstddef>
 
 namespace SPARTA_NS {
+
+// Kokkos uses the common argument type for the linear offset. A cell and
+// its slot each fit in int, but the cell-by-slot particle list can exceed it.
+KOKKOS_INLINE_FUNCTION
+int &cell_particle(const ArrayTypes<DeviceType>::t_int_2d &plist,
+                   std::size_t cell, int slot)
+{
+  return plist(cell,slot);
+}
 
 class GridKokkos : public Grid {
  public:

@@ -213,7 +213,7 @@ void ComputeTvibGridKokkos::operator()(TagComputeTvibGrid_compute_per_grid, cons
   const int np = d_cellcount[icell];
 
   for (int n = 0; n < np; n++) {
-    const int i = d_plist(icell,n);
+    const int i = cell_particle(d_plist,icell,n);
     const int ispecies = d_particles[i].ispecies;
     if (!d_species[ispecies].vibdof) continue;
     const int igroup = d_s2g(imix,ispecies);

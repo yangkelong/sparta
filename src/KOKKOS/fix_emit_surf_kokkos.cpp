@@ -1096,7 +1096,7 @@ void FixEmitSurfKokkos::operator()(TagFixEmitSurf_subsonic_grid, const int &i) c
 #else
   for (int n = 0; n < np; n++) {
 #endif
-    const int ip = d_plist(icell,n);
+    const int ip = cell_particle(d_plist,icell,n);
     const int ispecies = d_subsonic_particles[ip].ispecies;
     const double mass = d_species_all[ispecies].mass;
     const double *v = d_subsonic_particles[ip].v;
@@ -1301,7 +1301,7 @@ void FixEmitSurfKokkos::operator()(TagFixEmitSurf_mflow_grid, const int &i, doub
 #else
   for (int n = 0; n < np; n++) {
 #endif
-    const int ip = d_plist(icell,n);
+    const int ip = cell_particle(d_plist,icell,n);
     const int ispecies = d_subsonic_particles[ip].ispecies;
     const double mass = d_species_all[ispecies].mass;
     const double *v = d_subsonic_particles[ip].v;
