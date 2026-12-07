@@ -74,8 +74,8 @@ def make_consumer_case(name):
     return '\n'.join(lines+['run 20','run 80'])+'\n'
 
 CASES=['nr-random','nr-nearcp','nr-subcell','nr-random-reorder',
-       'nr-subcell-custom','qk-random','qk-subcell','qk-subcell-custom',
-       'nr-subcell-switch','nr-subcell-tally']
+       'nr-subcell-custom','qk-random','qk-nearcp','qk-subcell','qk-subcell-custom',
+       'nr-subcell-switch','nr-subcell-tally','qk-subcell-tally']
 
 def parse(screen):
     loops=[]
@@ -197,11 +197,14 @@ def validate_run(name,metrics,folder):
         tf=checked_frames(folder/'events.dump','TALLIES')
         assert [step for step,_,_ in tf]==list(range(sum(expected_steps)+1)),'missing tally output timestep'
         count=sum(len(rows) for _,_,rows in tf)
-        assert count==sum(r['counts']['Collide occurs'] for r in metrics['loops']),'tally rows lost or duplicated on retry'
+        assert count==sum(r['counts']['Collide occurs']-r['counts']['Gas reactions'] for r in metrics['loops']),'nonreacting collision tally rows lost or duplicated on retry'
         assert max(len(rows) for _,_,rows in tf)>4096,'tally overflow was not exercised'
 
-def structure_test(build,source,work):
-    build=build.resolve()/'src'
+def structure_test(build,source,work,gpu=False):
+    build=build.resolve()
+    cache=(build/'CMakeCache.txt').read_text()
+    compiler=re.search(r'^CMAKE_CXX_COMPILER:[^=]+=(.*)$',cache,re.M)[1]
+    build=build/'src'
     links=[p for p in (build/'CMakeFiles').glob('*/link.txt')
            if re.search(r'/main\.cpp\.o(?:\s|$)',p.read_text()) and '-o' in shlex.split(p.read_text())]
     assert len(links)==1,'expected one CMake solver executable link file'
@@ -213,11 +216,12 @@ def structure_test(build,source,work):
     cflags=shlex.split(re.search(r'^CXX_FLAGS = (.*)$',flags,re.M)[1])
     driver=Path(__file__).with_name('structure_driver.cpp')
     out=work/'structure-driver'
-    cmd=['c++','-DKOKKOS_DEPENDENCE',*cflags,*inc,str(driver),'-o',str(out),*link[first:]]
+    prelink=[arg for arg in link[1:first] if arg.startswith('-Wl,')]
+    cmd=[compiler,'-DKOKKOS_DEPENDENCE',*cflags,*inc,str(driver),'-o',str(out),*prelink,*link[first:]]
     result=subprocess.run(cmd,cwd=build,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
     (work/'structure-build.log').write_text(result.stdout)
     assert result.returncode==0,'structure driver compilation failed; see structure-build.log'
-    result=subprocess.run([str(out),str(source)],cwd=work,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+    result=subprocess.run([str(out),str(source)]+(['--gpu'] if gpu else []),cwd=work,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
     (work/'structure-results.txt').write_text(result.stdout)
     print(result.stdout,end='')
     assert result.returncode==0,'structure driver failed'
@@ -231,7 +235,7 @@ def main():
     ap.add_argument('--work-dir',type=Path)
     ap.add_argument('--gpu',action='store_true')
     ap.add_argument('--cases',nargs='+',default=CASES+CONSUMERS)
-    ap.add_argument('--structure-build',type=Path,help='CMake Serial host build directory; compile/link driver only')
+    ap.add_argument('--structure-build',type=Path,help='matching CMake build directory; compile/link driver only')
     args=ap.parse_args();SOURCE=args.source.resolve();DATA=SOURCE/'examples/qk'
     work=args.work_dir.resolve() if args.work_dir else Path(tempfile.mkdtemp(prefix='sparta-csr-regression-'))
     work.mkdir(parents=True,exist_ok=True)
@@ -265,10 +269,8 @@ def main():
         reports.append(dict(case=name,runs=observations))
         print(f'{name}: candidate exit {observations["candidate"]["status"]}',flush=True)
     if args.structure_build:
-        if args.gpu:failures.append('--structure-build requires Serial host mode')
-        else:
-            try:structure_test(args.structure_build,SOURCE,work)
-            except (AssertionError,RuntimeError) as e:failures.append(str(e))
+        try:structure_test(args.structure_build,SOURCE,work,args.gpu)
+        except (AssertionError,RuntimeError) as e:failures.append(str(e))
     report=dict(source=str(SOURCE),backend='CUDA' if args.gpu else 'Serial host',
                 binaries={label:dict(path=str(path),sha256=hashlib.sha256(path.read_bytes()).hexdigest()) for label,path in binaries.items()},
                 results=reports,failures=failures)

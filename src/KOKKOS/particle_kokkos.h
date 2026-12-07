@@ -158,6 +158,15 @@ class ParticleKokkos : public Particle {
   tdual_struct_tdual_int_2d_1d k_eiarray;
   tdual_struct_tdual_float_2d_1d k_edarray;
 
+  // Read-only host metadata for copying all custom fields during a retry.
+  int custom_count(bool floating_point, bool array) const
+  {
+    if (floating_point) return array ? ncustom_darray : ncustom_dvec;
+    return array ? ncustom_iarray : ncustom_ivec;
+  }
+  int custom_columns(bool floating_point, int which) const
+  { return floating_point ? edcol[which] : eicol[which]; }
+
   int sorted_kk;
 
   inline

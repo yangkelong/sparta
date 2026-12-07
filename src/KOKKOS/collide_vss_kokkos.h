@@ -92,8 +92,13 @@ class CollideVSSKokkos : public CollideVSS {
   void sync(ExecutionSpace, unsigned int);
   void modified(ExecutionSpace, unsigned int);
 
+  bool use_qk_csr_particle_list() const;
   bool use_csr_particle_list() const
-  { return !react && ngroups == 1 && !ambiflag; }
+  { return (!react && ngroups == 1 && !ambiflag) || use_qk_csr_particle_list(); }
+
+  // Called once after the majorant reset, before any collision mutates state.
+  // Public for NVCC extended lambdas.
+  void prepare_qk_csr();
 
   // NVCC extended lambdas require their enclosing member to be public.
   template < int DIM > void grow_nr_subcell_views();
@@ -404,6 +409,20 @@ class CollideVSSKokkos : public CollideVSS {
   DAT::t_int_1d d_nr_last_partner, d_nr_subcell_id, d_nr_subcell_next;
   DAT::t_int_1d d_nr_subcell_count, d_nr_subcell_first, d_nr_subcell_ring;
   Kokkos::View<std::size_t*,DeviceType> d_nr_subcell_offset;
+
+  // QK uses a fixed, generic birth bound: at most one new record per
+  // scheduled attempt. No species names or reaction-file assumptions.
+  int qk_csr_active;
+  std::size_t qk_csr_slots;
+  DAT::t_int_1d d_qk_nattempt, d_qk_initial_count;
+  DAT::t_float_1d d_qk_remain_after;
+  Kokkos::View<std::size_t*,DeviceType> d_qk_offsets;
+  DAT::t_int_1d d_qk_ids;
+  int qk_backup_nlocal;
+  DAT::t_int_1d d_qk_custom_int_backup;
+  DAT::t_float_1d d_qk_custom_float_backup;
+  void copy_qk_custom_backup(bool restore);
+  void release_qk_csr();
 
   void release_nr_scratch();
   void release_nr_subcell_scratch();

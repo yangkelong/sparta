@@ -4,6 +4,7 @@
 #include "library.h"
 #include "particle_kokkos.h"
 #include "grid_kokkos.h"
+#include "collide.h"
 #include "update.h"
 #include "kokkos_type.h"
 #include "sparta_masks.h"
@@ -23,7 +24,7 @@ static void command(SPARTA &s,const std::string &line) { s.input->one(line.c_str
 static auto& particles(SPARTA &s) { return *static_cast<ParticleKokkos*>(s.particle); }
 static auto& grid(SPARTA &s) { return *static_cast<GridKokkos*>(s.grid); }
 
-static void validate(SPARTA &s,const std::string &name,bool csr) {
+static void validate(SPARTA &s,const std::string &name,bool csr,bool capacity_rows=false) {
   auto &p=particles(s); auto &g=grid(s);
   static_assert(sizeof(decltype(g.d_plist_offsets)::non_const_value_type)>=8,
                 "CSR offsets must support more than 2^31 entries");
@@ -47,7 +48,8 @@ static void validate(SPARTA &s,const std::string &name,bool csr) {
     require(count[c]>=0,name+": negative count");
     if (csr) {
       require(offsets[c+1]>=offsets[c],name+": decreasing offsets");
-      require(offsets[c+1]-offsets[c]==std::size_t(count[c]),name+": row length mismatch");
+      require(capacity_rows ? offsets[c+1]-offsets[c]>=std::size_t(count[c]) :
+              offsets[c+1]-offsets[c]==std::size_t(count[c]),name+": row length mismatch");
       require(offsets[c+1]<=ids.extent(0),name+": row exceeds ID capacity");
     }
     for (int k=0;k<count[c];k++) {
@@ -59,7 +61,7 @@ static void validate(SPARTA &s,const std::string &name,bool csr) {
     }
   }
   require(total==std::size_t(p.nlocal),name+": particle count not conserved");
-  if(csr) require(offsets[g.nlocal]==total,name+": sentinel differs from N");
+  if(csr && !capacity_rows) require(offsets[g.nlocal]==total,name+": sentinel differs from N");
   for(int hits:seen) require(hits==1,name+": particle missing from lists");
   std::cout<<"PASS "<<name<<" G="<<g.nlocal<<" N="<<p.nlocal
            <<" IDs_capacity="<<g.d_plist_ids.extent(0)
@@ -125,9 +127,14 @@ int main(int argc,char**argv) {
   MPI_Init(&argc,&argv);
   int result=0;
   try {
-    require(argc==2,"usage: structure-driver /absolute/source/root");
+    require(argc==2 || (argc==3 && std::string(argv[2])=="--gpu"),
+            "usage: structure-driver /absolute/source/root [--gpu]");
     const std::string data=std::string(argv[1])+"/examples/qk/";
     std::vector<std::string> args={"csr-structure","-k","on","-sf","kk","-screen","none","-log","none"};
+    if(argc==3) {
+      args.insert(args.begin()+3,{"g","1"});
+      args.insert(args.end(),{"-pk","kokkos","gpu/aware","no"});
+    }
     std::vector<char*> av;for(auto &a:args) av.push_back(a.data());
     {
       SPARTA s(av.size(),av.data(),MPI_COMM_WORLD);
@@ -154,8 +161,25 @@ int main(int argc,char**argv) {
       command(s,"global particle/reorder 1");
       s.update->ntimestep=1;sort(s);validate(s,"reorder",true);verify_custom(s,custom);
       command(s,"react qk "+data+"air.tce");
+      command(s,"collide_modify partners subcell");
       s.init();
-      sort(s);validate(s,"NR to QK rectangular fallback",false);verify_custom(s,custom);
+      sort(s);validate(s,"NR to QK compact sort",true);verify_custom(s,custom);
+      distribute(s,false);
+      command(s,"global fnum 1.0e9");
+      command(s,"timestep 7.0e-9");
+      const int before_qk=p.nlocal;
+      command(s,"run 1");
+      validate(s,"QK capacity rows after collision",true,true);verify_custom(s,custom);
+      require(s.collide->nattempt_one>0,"QK capacity fixture did not exercise positive attempt counts");
+      auto qk_offsets=Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),g.d_plist_offsets);
+      require(qk_offsets[g.nlocal]==std::size_t(before_qk)+s.collide->nattempt_one,
+              "QK total row capacity differs from N0 + actual nattempt");
+      command(s,"collide_modify remain no");s.init();
+      sort(s);validate(s,"QK remain=no rectangular fallback",false);verify_custom(s,custom);
+      command(s,"collide_modify remain yes scheme mcf");s.init();
+      sort(s);validate(s,"QK MCF rectangular fallback",false);verify_custom(s,custom);
+      command(s,"collide_modify scheme ntc");s.init();
+      sort(s);validate(s,"QK returns to compact sort",true);verify_custom(s,custom);
       command(s,"react none");
       s.init();
       sort(s);validate(s,"QK to NR CSR",true);verify_custom(s,custom);
