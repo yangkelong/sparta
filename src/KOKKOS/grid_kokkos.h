@@ -17,7 +17,9 @@
 
 #include "grid.h"
 #include "kokkos_type.h"
+#include "cell_particle_list_kokkos.h"
 #include <Kokkos_UnorderedMap.hpp>
+#include <cstddef>
 
 namespace SPARTA_NS {
 
@@ -177,6 +179,13 @@ class GridKokkos : public Grid {
 
   DAT::t_int_1d d_cellcount;
   DAT::t_int_2d d_plist;
+  Kokkos::View<std::size_t*,DeviceType> d_plist_offsets;
+  DAT::t_int_1d d_plist_ids;
+
+  CellParticleListKokkos particle_list() const
+  {
+    return {d_plist,d_plist_offsets,d_plist_ids};
+  }
 
   // hash for all cell IDs (owned,ghost,parent).  The _d postfix refers to the
   // fact that this hash lives on "device"

@@ -73,7 +73,7 @@ void FixTempRescaleKokkos::end_of_step_no_average(double t_target_in)
 
   GridKokkos* grid_kk = (GridKokkos*) grid;
   d_cellcount = grid_kk->d_cellcount;
-  d_plist = grid_kk->d_plist;
+  d_plist = grid_kk->particle_list();
 
   int nglocal = grid->nlocal;
 
@@ -110,7 +110,7 @@ void FixTempRescaleKokkos::operator()(TagFixTempRescale_end_of_step_no_average, 
   // 5 tallies per particle: Mass, mVx, mVy, mVz, mV^2
 
   for (int n = 0; n < count; n++) {
-    const int ip = d_plist(icell,n);
+    const int ip = cell_particle(d_plist,icell,n);
 
     const int ispecies = d_particles[ip].ispecies;
     const double mass = d_species[ispecies].mass;
@@ -143,7 +143,7 @@ void FixTempRescaleKokkos::operator()(TagFixTempRescale_end_of_step_no_average, 
   // rescale thermal velocity components
 
   for (int n = 0; n < count; n++) {
-    const int ip = d_plist(icell,n);
+    const int ip = cell_particle(d_plist,icell,n);
     const int ispecies = d_particles[ip].ispecies;
     const double mass = d_species[ispecies].mass;
     v = d_particles[ip].v;
@@ -173,7 +173,7 @@ void FixTempRescaleKokkos::end_of_step_average(double t_target_in)
 
   GridKokkos* grid_kk = (GridKokkos*) grid;
   d_cellcount = grid_kk->d_cellcount;
-  d_plist = grid_kk->d_plist;
+  d_plist = grid_kk->particle_list();
   d_cells = grid_kk->k_cells.view_device();
   grid_kk->sync(Device,CELL_MASK);
 
@@ -247,7 +247,7 @@ void FixTempRescaleKokkos::operator()(TagFixTempRescale_end_of_step_average1, co
   // 5 tallies per particle: Mass, mVx, mVy, mVz, mV^2
 
   for (int n = 0; n < count; n++) {
-    const int ip = d_plist(icell,n);
+    const int ip = cell_particle(d_plist,icell,n);
     const int ispecies = d_particles[ip].ispecies;
     const double mass = d_species[ispecies].mass;
     v = d_particles[ip].v;
@@ -301,7 +301,7 @@ void FixTempRescaleKokkos::operator()(TagFixTempRescale_end_of_step_average2, co
   // rescale thermal velocity components
 
   for (int n = 0; n < count; n++) {
-    const int ip = d_plist(icell,n);
+    const int ip = cell_particle(d_plist,icell,n);
     const int ispecies = d_particles[ip].ispecies;
     const double mass = d_species[ispecies].mass;
     double* v = d_particles[ip].v;

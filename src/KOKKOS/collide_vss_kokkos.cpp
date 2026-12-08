@@ -15,6 +15,7 @@
 #include "math.h"
 #include "string.h"
 #include "stdlib.h"
+#include <limits>
 #include "collide_vss_kokkos.h"
 #include "grid.h"
 #include "domain.h"
@@ -162,6 +163,9 @@ CollideVSSKokkos::CollideVSSKokkos(SPARTA *sparta, int narg, char **arg) :
 
   random_backup = NULL;
   react_defined = 0;
+  qk_csr_active = 0;
+  qk_csr_slots = 0;
+  qk_backup_nlocal = 0;
 
   maxdelete = DELTADELETE;
 }
@@ -185,6 +189,13 @@ CollideVSSKokkos::~CollideVSSKokkos()
 
 void CollideVSSKokkos::init()
 {
+  // A reaction style may have been deleted/replaced between runs. Even an
+  // inactive KKCopy is copied with this functor, so discard stale borrowed
+  // reaction Views before any kernel captures *this.
+  react_kk_copy.reset();
+  react_qk_kk_copy.reset();
+  react_tceqk_kk_copy.reset();
+
   // error check
 
   // initially read-in per-species params must match current species list
@@ -335,6 +346,9 @@ void CollideVSSKokkos::init()
   // if recombination reactions exist, set flags per species pair
 
   recombflag = 0;
+  // A later run may disable reactions without replacing the collision style.
+  // Do not dispatch through the stale copy of the previous reaction object.
+  react_defined = (react != nullptr);
   if (react) {
     react_defined = 1;
 
@@ -478,8 +492,27 @@ void CollideVSSKokkos::operator()(TagCollideResetVremax, const int &icell) const
   NTC algorithm
 ------------------------------------------------------------------------- */
 
+bool CollideVSSKokkos::use_qk_csr_particle_list() const
+{
+  // QK supports only D/E on this path: it appends at most one record and
+  // never deletes/reorders an existing slot during a collision pass.
+  return react && dynamic_cast<ReactQKKokkos*>(react) &&
+    ngroups == 1 && !ambiflag && !mcflag && remainflag && !recombflag;
+}
+
 void CollideVSSKokkos::collisions()
 {
+  const int was_qk_csr = qk_csr_active;
+  qk_csr_active = use_qk_csr_particle_list() &&
+    ((GridKokkos*)grid)->particle_list().is_csr();
+  if (was_qk_csr && !qk_csr_active) release_qk_csr();
+  // A run may switch from the compact nonreacting path to a rectangular
+  // reacting/group/ambipolar path. Do not keep both scratch owners resident.
+  if (!((GridKokkos*) grid)->particle_list().is_csr())
+    release_nr_scratch();
+  else
+    d_plist_backup = {}; // a previous reacting run may still own this backup
+
   // if requested, reset vrwmax & remain
 
   if (update->ntimestep == vre_next) {
@@ -505,6 +538,8 @@ void CollideVSSKokkos::collisions()
   dt = update->dt;
   fnum = update->fnum;
   boltz = update->boltz;
+
+  if (qk_csr_active) prepare_qk_csr();
 
   // perform collisions:
   // variant for ambipolar approximation or not
@@ -771,10 +806,15 @@ template < int NEARCP, int GASTALLY > void CollideVSSKokkos::collisions_one(COLL
   GridKokkos* grid_kk = (GridKokkos*) grid;
   grid_kk->sync(Device,CINFO_MASK);
   d_plist = grid_kk->d_plist;
+  d_particle_list = grid_kk->particle_list();
 
   copymode = 1;
 
-  if (NEARCP) {
+  if (d_particle_list.is_csr()) {
+    release_nr_subcell_scratch();
+    if (NEARCP) grow_nr_partner_view();
+    else release_nr_scratch();
+  } else if (NEARCP) {
     if (int(d_nn_last_partner.extent(0)) < nglocal || int(d_nn_last_partner.extent(1)) < d_plist.extent(1))
       MemKK::realloc_kokkos(d_nn_last_partner,"collide:nn_last_partner",nglocal,d_plist.extent(1));
     //Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType, TagCollideZeroNN>(0,nglocal),*this);
@@ -793,7 +833,7 @@ template < int NEARCP, int GASTALLY > void CollideVSSKokkos::collisions_one(COLL
 
   h_retry() = 1;
 
-  if (react) {
+  if (react && !qk_csr_active) {
     double extra_factor = 1.0;
     if (sparta->kokkos->react_retry_flag)
       extra_factor = sparta->kokkos->react_extra;
@@ -813,9 +853,11 @@ template < int NEARCP, int GASTALLY > void CollideVSSKokkos::collisions_one(COLL
     maxcellcount = particle_kk->get_maxcellcount();
     int maxcellcount_extra = maxcellcount*extra_factor;
     if (d_plist.extent(1) < maxcellcount_extra) {
+      d_particle_list = {};
       d_plist = {};
       Kokkos::resize(grid_kk->d_plist,nglocal,maxcellcount_extra);
       d_plist = grid_kk->d_plist;
+      d_particle_list = grid_kk->particle_list();
       if (NEARCP)
         MemKK::realloc_kokkos(d_nn_last_partner,"collide:nn_last_partner",nglocal,maxcellcount_extra);
     }
@@ -919,6 +961,8 @@ template < int NEARCP, int GASTALLY > void CollideVSSKokkos::collisions_one(COLL
     }
 
     if (h_retry()) {
+      if (qk_csr_active)
+        error->one(FLERR,"QK CSR per-attempt particle capacity bound violated");
       //printf("Retrying, reason %i %i %i !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n",h_maxdelete() > d_dellist.extent(0),h_maxcellcount() > d_plist.extent(1),h_part_grow());
       if (!do_backup) {
         error->one(FLERR,"Ran out of space in Kokkos collisions, increase react/extra"
@@ -941,9 +985,11 @@ template < int NEARCP, int GASTALLY > void CollideVSSKokkos::collisions_one(COLL
       maxcellcount = h_maxcellcount();
       particle_kk->set_maxcellcount(maxcellcount);
       if (d_plist.extent(1) < maxcellcount) {
+        d_particle_list = {};
         d_plist = {};
         Kokkos::resize(grid_kk->d_plist,nglocal,maxcellcount);
         d_plist = grid_kk->d_plist;
+        d_particle_list = grid_kk->particle_list();
       }
 
       auto nlocal_new = h_nlocal();
@@ -970,6 +1016,7 @@ template < int NEARCP, int GASTALLY > void CollideVSSKokkos::collisions_one(COLL
 
   d_particles = t_particle_1d(); // destroy reference to reduce memory use
   d_nn_last_partner = {};
+  d_particle_list = {};
   d_plist = {};
 }
 
@@ -977,7 +1024,7 @@ KOKKOS_INLINE_FUNCTION
 void CollideVSSKokkos::operator()(TagCollideZeroNN, const int &icell) const {
   const int np = grid_kk_copy.obj.d_cellcount[icell];
   for (int i = 0; i < np; i++)
-    d_nn_last_partner(icell,i) = 0;
+    scratch_last_partner(icell,i) = 0;
 }
 
 template < int NEARCP, int GASTALLY, int ATOMIC_REDUCTION >
@@ -992,12 +1039,13 @@ KOKKOS_INLINE_FUNCTION
 void CollideVSSKokkos::operator()(TagCollideCollisionsOne< NEARCP, GASTALLY, ATOMIC_REDUCTION >, const int &icell, COLLIDE_REDUCE &reduce) const {
   if (d_retry()) return;
 
-  int np = grid_kk_copy.obj.d_cellcount[icell];
+  int np = qk_csr_active ? d_qk_initial_count(icell) :
+                          grid_kk_copy.obj.d_cellcount[icell];
   if (np <= 1) return;
 
   if (NEARCP) {
     for (int i = 0; i < np; i++)
-      d_nn_last_partner(icell,i) = 0;
+      scratch_last_partner(icell,i) = 0;
   }
 
   const double volume = grid_kk_copy.obj.k_cinfo.view_device()[icell].volume / grid_kk_copy.obj.k_cinfo.view_device()[icell].weight;
@@ -1037,8 +1085,8 @@ void CollideVSSKokkos::operator()(TagCollideCollisionsOne< NEARCP, GASTALLY, ATO
       while (i == j) j = np * rand_gen.drand();
     }
 
-    Particle::OnePart* ipart = &d_particles[d_plist(icell,i)];
-    Particle::OnePart* jpart = &d_particles[d_plist(icell,j)];
+    Particle::OnePart* ipart = &d_particles[cell_particle(d_particle_list,icell,i)];
+    Particle::OnePart* jpart = &d_particles[cell_particle(d_particle_list,icell,j)];
     Particle::OnePart* kpart;
 
     // test if collision actually occurs, then perform it
@@ -1048,8 +1096,8 @@ void CollideVSSKokkos::operator()(TagCollideCollisionsOne< NEARCP, GASTALLY, ATO
     if (!test_collision_kokkos(icell,0,0,ipart,jpart,precoln,rand_gen)) continue;
 
     if (NEARCP) {
-      d_nn_last_partner(icell,i) = j+1;
-      d_nn_last_partner(icell,j) = i+1;
+      scratch_last_partner(icell,i) = j+1;
+      scratch_last_partner(icell,j) = i+1;
     }
 
     // if recombination reaction is possible for this IJ pair
@@ -1073,7 +1121,7 @@ void CollideVSSKokkos::operator()(TagCollideCollisionsOne< NEARCP, GASTALLY, ATO
         //react->recomb_part3 = &particles[plist[k]];
         //react->recomb_species = react->recomb_part3->ispecies;
         //react->recomb_density = np * update->fnum / volume;
-        recomb_part3 = &d_particles[d_plist(icell,k)];
+        recomb_part3 = &d_particles[cell_particle(d_particle_list,icell,k)];
         recomb_species = recomb_part3->ispecies;
         recomb_density = np * fnum / volume;
       }
@@ -1131,7 +1179,7 @@ void CollideVSSKokkos::operator()(TagCollideCollisionsOne< NEARCP, GASTALLY, ATO
     if (!jpart) {
       int ndelete = Kokkos::atomic_fetch_add(&d_ndelete(),1);
       if (ndelete < d_dellist.extent(0)) {
-        d_dellist(ndelete) = d_plist(icell,j);
+        d_dellist(ndelete) = cell_particle(d_particle_list,icell,j);
       } else {
         d_retry() = 1;
         d_maxdelete() += DELTADELETE;
@@ -1139,8 +1187,8 @@ void CollideVSSKokkos::operator()(TagCollideCollisionsOne< NEARCP, GASTALLY, ATO
         return;
       }
       np--;
-      d_plist(icell,j) = d_plist(icell,np);
-      if (NEARCP) d_nn_last_partner(icell,j) = d_nn_last_partner(icell,np);
+      cell_particle(d_particle_list,icell,j) = cell_particle(d_particle_list,icell,np);
+      if (NEARCP) scratch_last_partner(icell,j) = scratch_last_partner(icell,np);
       if (np < 2) break;
     }
 
@@ -1149,9 +1197,11 @@ void CollideVSSKokkos::operator()(TagCollideCollisionsOne< NEARCP, GASTALLY, ATO
     // particle data structs may have been realloced by kpart
 
     if (kpart) {
-      if (np < d_plist.extent(1)) {
-        if (NEARCP) d_nn_last_partner(icell,np) = 0;
-        d_plist(icell,np++) = index_kpart;
+      if (std::size_t(np) < (qk_csr_active ?
+          d_particle_list.offsets(icell+1)-d_particle_list.offsets(icell) :
+          d_plist.extent(1))) {
+        if (NEARCP) scratch_last_partner(icell,np) = 0;
+        cell_particle(d_particle_list,icell,np++) = index_kpart;
       } else {
         d_retry() = 1;
         d_maxcellcount() += DELTACELLCOUNT;
@@ -1162,7 +1212,169 @@ void CollideVSSKokkos::operator()(TagCollideCollisionsOne< NEARCP, GASTALLY, ATO
     }
   }
 
+  if (qk_csr_active) grid_kk_copy.obj.d_cellcount[icell] = np;
+
   rand_pool.free_state(rand_gen);
+}
+
+/* ----------------------------------------------------------------------
+   reuse nonreacting scratch capacity across steps; every active entry is
+   initialized by the collision kernel, so growth need not preserve contents
+------------------------------------------------------------------------- */
+
+namespace {
+template <class ViewType>
+void grow_nr_collide_view(ViewType &view, const char *label, std::size_t need)
+{
+  if (need <= view.extent(0)) return;
+  const std::size_t capacity = need + MAX(need / 8,std::size_t(64));
+  MemKK::realloc_kokkos(view,label,capacity);
+}
+}
+
+// Build a capacity CSR from the compact sorted list, preserving slot order.
+// A second reusable ID pool avoids overlapping source/destination writes.
+void CollideVSSKokkos::prepare_qk_csr()
+{
+  auto pk = (ParticleKokkos*)particle;
+  auto gk = (GridKokkos*)grid;
+  sync(Device,ALL_MASK);
+  pk->sync(Device,PARTICLE_MASK|CUSTOM_MASK);
+  gk->sync(Device,CINFO_MASK);
+  const int nc = nglocal;
+  grow_nr_collide_view(d_qk_nattempt,"collide:qk_attempt",nc);
+  grow_nr_collide_view(d_qk_initial_count,"collide:qk_initial_count",nc);
+  grow_nr_collide_view(d_qk_remain_after,"collide:qk_remain_after",nc);
+  grow_nr_collide_view(d_qk_offsets,"collide:qk_capacity_offsets",std::size_t(nc)+1);
+  const auto counts = gk->d_cellcount;
+  const auto initial = d_qk_initial_count;
+  const auto attempts = d_qk_nattempt;
+  const auto remains = d_remain;
+  const auto after = d_qk_remain_after;
+  const auto majorant = d_vremax;
+  const auto cinfo = gk->k_cinfo.view_device();
+  const double l_dt = dt, l_fnum = fnum;
+  int invalid = 0;
+  Kokkos::parallel_reduce("Collide:QKPlan",Kokkos::RangePolicy<DeviceType>(0,nc),
+    KOKKOS_LAMBDA(const int c, int &bad) {
+      const int np = counts(c);
+      initial(c) = np;
+      attempts(c) = 0;
+      after(c) = remains(c,0,0);
+      if (np <= 1) return;
+      const double volume = cinfo(c).volume / cinfo(c).weight;
+      const double value = 0.5*np*(np-1)*majorant(c,0,0)*l_dt*l_fnum/volume + remains(c,0,0);
+      // Comparison also rejects NaN/infinity before the conversion to int.
+      if (!(volume > 0.0) || !(value >= 0.0) ||
+          !(value < double(MAXSMALLINT-np)+1.0)) {
+        bad = 1;
+        return;
+      }
+      const int a = static_cast<int>(value);
+      attempts(c) = a;
+      after(c) = value-a;
+    },invalid);
+  if (invalid)
+    error->one(FLERR,"Invalid volume or excessive QK CSR per-cell attempt capacity");
+  const auto offsets = d_qk_offsets;
+  std::size_t required = 0;
+  Kokkos::parallel_scan("Collide:QKCapacityOffsets",
+    Kokkos::RangePolicy<DeviceType,Kokkos::IndexType<std::size_t>>(0,std::size_t(nc)+1),
+    KOKKOS_LAMBDA(const std::size_t c, std::size_t &sum, const bool final) {
+      if (final) offsets(c) = sum;
+      if (c < std::size_t(nc)) sum += std::size_t(initial(c))+attempts(c);
+    },required);
+  if (required > std::size_t(MAXSMALLINT))
+    error->one(FLERR,"Per-processor QK CSR particle capacity is too big");
+  qk_csr_slots = required;
+  grow_nr_collide_view(d_qk_ids,"collide:qk_capacity_ids",required);
+  const auto old_offsets = gk->d_plist_offsets;
+  const auto old_ids = gk->d_plist_ids;
+  const auto ids = d_qk_ids;
+  Kokkos::parallel_for("Collide:QKRepack",Kokkos::RangePolicy<DeviceType>(0,nc),
+    KOKKOS_LAMBDA(const int c) {
+      for (int k = 0; k < initial(c); ++k)
+        ids(offsets(c)+k) = old_ids(old_offsets(c)+k);
+    });
+  // Both sides retain ownership; no per-step allocation or deallocation.
+  gk->d_plist_offsets = d_qk_offsets;
+  d_qk_offsets = old_offsets;
+  gk->d_plist_ids = d_qk_ids;
+  d_qk_ids = old_ids;
+  if (required > pk->k_particles.view_device().extent(0))
+    pk->grow(static_cast<int>(required)-particle->nlocal);
+}
+
+void CollideVSSKokkos::release_qk_csr()
+{
+  d_qk_nattempt = {};
+  d_qk_initial_count = {};
+  d_qk_remain_after = {};
+  d_qk_offsets = {};
+  d_qk_ids = {};
+  d_qk_custom_int_backup = {};
+  d_qk_custom_float_backup = {};
+  d_particles_backup = {};
+  d_vremax_backup = {};
+  d_remain_backup = {};
+  qk_csr_slots = 0;
+  qk_backup_nlocal = 0;
+}
+
+void CollideVSSKokkos::release_nr_subcell_scratch()
+{
+  d_nr_subcell_id = {};
+  d_nr_subcell_next = {};
+  d_nr_subcell_count = {};
+  d_nr_subcell_first = {};
+  d_nr_subcell_ring = {};
+  d_nr_subcell_offset = {};
+}
+
+void CollideVSSKokkos::release_nr_scratch()
+{
+  d_nr_last_partner = {};
+  release_nr_subcell_scratch();
+}
+
+void CollideVSSKokkos::grow_nr_partner_view()
+{
+  grow_nr_collide_view(d_nr_last_partner,"collide:nr_last_partner",
+                       qk_csr_active ? qk_csr_slots : static_cast<std::size_t>(particle->nlocal));
+}
+
+template < int DIM >
+void CollideVSSKokkos::grow_nr_subcell_views()
+{
+  grow_nr_partner_view();
+  const std::size_t nparticle = qk_csr_active ? qk_csr_slots : particle->nlocal;
+  grow_nr_collide_view(d_nr_subcell_id,"collide:nr_subcell_id",nparticle);
+  grow_nr_collide_view(d_nr_subcell_next,"collide:nr_subcell_next",nparticle);
+
+  const std::size_t ncell = nglocal;
+  grow_nr_collide_view(d_nr_subcell_offset,"collide:nr_subcell_offset",ncell+1);
+  const auto offsets = d_nr_subcell_offset;
+  const auto counts = ((GridKokkos*) grid)->d_cellcount;
+  std::size_t nsubcell = 0;
+  Kokkos::parallel_scan("Collide:NRSubcellOffsets",
+    Kokkos::RangePolicy<DeviceType,Kokkos::IndexType<std::size_t>>(0,ncell+1),
+    KOKKOS_LAMBDA(const std::size_t cell, std::size_t &sum, const bool final) {
+      if (final) offsets(cell) = sum;
+      if (cell == ncell) return;
+      const int np = counts(cell);
+      if (np <= 1) return;
+      // Use the same geometry as the collision kernel. This pass only reads
+      // counts; it does not draw random numbers or precompute nattempt.
+      const int nsub = DIM == 2 ? static_cast<int>(sqrt((double)np)+1.0e-9) :
+                                 static_cast<int>(cbrt((double)np)+1.0e-9);
+      std::size_t extent = std::size_t(nsub)*nsub;
+      if (DIM == 3) extent *= nsub;
+      sum += extent;
+    },nsubcell);
+
+  grow_nr_collide_view(d_nr_subcell_count,"collide:nr_subcell_count",nsubcell);
+  grow_nr_collide_view(d_nr_subcell_first,"collide:nr_subcell_first",nsubcell);
+  grow_nr_collide_view(d_nr_subcell_ring,"collide:nr_subcell_ring",nsubcell);
 }
 
 /* ----------------------------------------------------------------------
@@ -1208,10 +1420,12 @@ template < int DIM, int GASTALLY > void CollideVSSKokkos::collisions_one_subcell
   GridKokkos* grid_kk = (GridKokkos*) grid;
   grid_kk->sync(Device,CINFO_MASK|CELL_MASK);
   d_plist = grid_kk->d_plist;
+  d_particle_list = grid_kk->particle_list();
 
   copymode = 1;
 
-  grow_subcell_views(nglocal,d_plist.extent(1));
+  if (d_particle_list.is_csr()) grow_nr_subcell_views<DIM>();
+  else grow_subcell_views(nglocal,d_plist.extent(1));
 
   /* ATOMIC_REDUCTION: 1 = use atomics
                        0 = don't need atomics
@@ -1225,7 +1439,7 @@ template < int DIM, int GASTALLY > void CollideVSSKokkos::collisions_one_subcell
 
   h_retry() = 1;
 
-  if (react) {
+  if (react && !qk_csr_active) {
     double extra_factor = 1.0;
     if (sparta->kokkos->react_retry_flag)
       extra_factor = sparta->kokkos->react_extra;
@@ -1245,9 +1459,11 @@ template < int DIM, int GASTALLY > void CollideVSSKokkos::collisions_one_subcell
     maxcellcount = particle_kk->get_maxcellcount();
     int maxcellcount_extra = maxcellcount*extra_factor;
     if (d_plist.extent(1) < maxcellcount_extra) {
+      d_particle_list = {};
       d_plist = {};
       Kokkos::resize(grid_kk->d_plist,nglocal,maxcellcount_extra);
       d_plist = grid_kk->d_plist;
+      d_particle_list = grid_kk->particle_list();
       grow_subcell_views(nglocal,maxcellcount_extra);
     }
 
@@ -1350,6 +1566,8 @@ template < int DIM, int GASTALLY > void CollideVSSKokkos::collisions_one_subcell
     }
 
     if (h_retry()) {
+      if (qk_csr_active)
+        error->one(FLERR,"QK CSR per-attempt particle capacity bound violated");
       if (!do_backup) {
         error->one(FLERR,"Ran out of space in Kokkos collisions, increase react/extra"
                          " or use react/retry");
@@ -1372,9 +1590,11 @@ template < int DIM, int GASTALLY > void CollideVSSKokkos::collisions_one_subcell
       maxcellcount = h_maxcellcount();
       particle_kk->set_maxcellcount(maxcellcount);
       if (d_plist.extent(1) < maxcellcount) {
+        d_particle_list = {};
         d_plist = {};
         Kokkos::resize(grid_kk->d_plist,nglocal,maxcellcount);
         d_plist = grid_kk->d_plist;
+        d_particle_list = grid_kk->particle_list();
         grow_subcell_views(nglocal,maxcellcount);
       }
 
@@ -1407,6 +1627,7 @@ template < int DIM, int GASTALLY > void CollideVSSKokkos::collisions_one_subcell
   d_subcell_first = {};
   d_subcell_next = {};
   d_subcell_ring = {};
+  d_particle_list = {};
   d_plist = {};
 }
 
@@ -1422,14 +1643,15 @@ KOKKOS_INLINE_FUNCTION
 void CollideVSSKokkos::operator()(TagCollideCollisionsOneSubcell< DIM, GASTALLY, ATOMIC_REDUCTION >, const int &icell, COLLIDE_REDUCE &reduce) const {
   if (d_retry()) return;
 
-  int np = grid_kk_copy.obj.d_cellcount[icell];
+  int np = qk_csr_active ? d_qk_initial_count(icell) :
+                          grid_kk_copy.obj.d_cellcount[icell];
   if (np <= 1) return;
 
   // zero previous-partner records for this cell
   // used to avoid an immediate 2nd collision of the same pair
 
   for (int ii = 0; ii < np; ii++)
-    d_nn_last_partner(icell,ii) = 0;
+    scratch_last_partner(icell,ii) = 0;
 
   const double volume = grid_kk_copy.obj.k_cinfo.view_device()[icell].volume / grid_kk_copy.obj.k_cinfo.view_device()[icell].weight;
   if (volume == 0.0) d_error_flag() = 1;
@@ -1483,8 +1705,8 @@ void CollideVSSKokkos::operator()(TagCollideCollisionsOneSubcell< DIM, GASTALLY,
     const int i = np * rand_gen.drand();
     const int j = find_nn_subcell<DIM>(rand_gen,i,np,icell,nsub,nsubsq);
 
-    Particle::OnePart* ipart = &d_particles[d_plist(icell,i)];
-    Particle::OnePart* jpart = &d_particles[d_plist(icell,j)];
+    Particle::OnePart* ipart = &d_particles[cell_particle(d_particle_list,icell,i)];
+    Particle::OnePart* jpart = &d_particles[cell_particle(d_particle_list,icell,j)];
     Particle::OnePart* kpart;
 
     // test if collision actually occurs, then perform it
@@ -1492,8 +1714,8 @@ void CollideVSSKokkos::operator()(TagCollideCollisionsOneSubcell< DIM, GASTALLY,
 
     if (!test_collision_kokkos(icell,0,0,ipart,jpart,precoln,rand_gen)) continue;
 
-    d_nn_last_partner(icell,i) = j+1;
-    d_nn_last_partner(icell,j) = i+1;
+    scratch_last_partner(icell,i) = j+1;
+    scratch_last_partner(icell,j) = i+1;
 
     // if recombination reaction is possible for this IJ pair
     // pick a 3rd particle to participate and set cell number density
@@ -1510,7 +1732,7 @@ void CollideVSSKokkos::operator()(TagCollideCollisionsOneSubcell< DIM, GASTALLY,
       else {
         int k = np * rand_gen.drand();
         while (k == i || k == j) k = np * rand_gen.drand();
-        recomb_part3 = &d_particles[d_plist(icell,k)];
+        recomb_part3 = &d_particles[cell_particle(d_particle_list,icell,k)];
         recomb_species = recomb_part3->ispecies;
         recomb_density = np * fnum / volume;
       }
@@ -1565,7 +1787,7 @@ void CollideVSSKokkos::operator()(TagCollideCollisionsOneSubcell< DIM, GASTALLY,
     if (!jpart) {
       int ndelete = Kokkos::atomic_fetch_add(&d_ndelete(),1);
       if (ndelete < d_dellist.extent(0)) {
-        d_dellist(ndelete) = d_plist(icell,j);
+        d_dellist(ndelete) = cell_particle(d_particle_list,icell,j);
       } else {
         d_retry() = 1;
         d_maxdelete() += DELTADELETE;
@@ -1573,8 +1795,8 @@ void CollideVSSKokkos::operator()(TagCollideCollisionsOneSubcell< DIM, GASTALLY,
         return;
       }
       np--;
-      d_plist(icell,j) = d_plist(icell,np);
-      d_nn_last_partner(icell,j) = d_nn_last_partner(icell,np);
+      cell_particle(d_particle_list,icell,j) = cell_particle(d_particle_list,icell,np);
+      scratch_last_partner(icell,j) = scratch_last_partner(icell,np);
       unbin_one_subcell(icell,j,np);
       if (np < 2) break;
     }
@@ -1583,9 +1805,11 @@ void CollideVSSKokkos::operator()(TagCollideCollisionsOneSubcell< DIM, GASTALLY,
     // kpart was just added to particle list, index = index_kpart
 
     if (kpart) {
-      if (np < d_plist.extent(1)) {
-        d_nn_last_partner(icell,np) = 0;
-        d_plist(icell,np++) = index_kpart;
+      if (std::size_t(np) < (qk_csr_active ?
+          d_particle_list.offsets(icell+1)-d_particle_list.offsets(icell) :
+          d_plist.extent(1))) {
+        scratch_last_partner(icell,np) = 0;
+        cell_particle(d_particle_list,icell,np++) = index_kpart;
       } else {
         d_retry() = 1;
         d_maxcellcount() += DELTACELLCOUNT;
@@ -1605,6 +1829,8 @@ void CollideVSSKokkos::operator()(TagCollideCollisionsOneSubcell< DIM, GASTALLY,
     if (kpart) bin_one_subcell<DIM>(icell,np-1,nsub,lo,ood);
   }
 
+  if (qk_csr_active) grid_kk_copy.obj.d_cellcount[icell] = np;
+
   rand_pool.free_state(rand_gen);
 }
 
@@ -1622,12 +1848,12 @@ void CollideVSSKokkos::rebin_subcell(int icell, int np, int nsub,
   if (DIM == 3) nsubcell *= nsub;
 
   for (int isc = 0; isc < nsubcell; isc++) {
-    d_subcell_count(icell,isc) = 0;
-    d_subcell_first(icell,isc) = -1;
+    scratch_subcell_count(icell,isc) = 0;
+    scratch_subcell_first(icell,isc) = -1;
   }
 
   for (int n = 0; n < np; n++) {
-    double *x = d_particles[d_plist(icell,n)].x;
+    double *x = d_particles[cell_particle(d_particle_list,icell,n)].x;
     int ix = static_cast<int> ((x[0]-lo[0])*ood[0]);
     ix = MIN(MAX(ix,0),nsub-1);
     int iy = static_cast<int> ((x[1]-lo[1])*ood[1]);
@@ -1639,10 +1865,10 @@ void CollideVSSKokkos::rebin_subcell(int icell, int np, int nsub,
     } else iz = 0;
 
     int isc = (iz*nsub + iy)*nsub + ix;
-    d_subcell_id(icell,n) = isc;
-    d_subcell_next(icell,n) = d_subcell_first(icell,isc);
-    d_subcell_first(icell,isc) = n;
-    d_subcell_count(icell,isc)++;
+    scratch_subcell_id(icell,n) = isc;
+    scratch_subcell_next(icell,n) = scratch_subcell_first(icell,isc);
+    scratch_subcell_first(icell,isc) = n;
+    scratch_subcell_count(icell,isc)++;
   }
 }
 
@@ -1658,7 +1884,7 @@ KOKKOS_INLINE_FUNCTION
 void CollideVSSKokkos::bin_one_subcell(int icell, int n, int nsub,
                                        const double *lo, const double *ood) const
 {
-  const double *x = d_particles[d_plist(icell,n)].x;
+  const double *x = d_particles[cell_particle(d_particle_list,icell,n)].x;
 
   int ix = static_cast<int> ((x[0]-lo[0])*ood[0]);
   ix = MIN(MAX(ix,0),nsub-1);
@@ -1671,10 +1897,10 @@ void CollideVSSKokkos::bin_one_subcell(int icell, int n, int nsub,
   } else iz = 0;
 
   int isc = (iz*nsub + iy)*nsub + ix;
-  d_subcell_id(icell,n) = isc;
-  d_subcell_next(icell,n) = d_subcell_first(icell,isc);
-  d_subcell_first(icell,isc) = n;
-  d_subcell_count(icell,isc)++;
+  scratch_subcell_id(icell,n) = isc;
+  scratch_subcell_next(icell,n) = scratch_subcell_first(icell,isc);
+  scratch_subcell_first(icell,isc) = n;
+  scratch_subcell_count(icell,isc)++;
 }
 
 /* ----------------------------------------------------------------------
@@ -1691,16 +1917,16 @@ void CollideVSSKokkos::unbin_one_subcell(int icell, int j, int np) const
 {
   // unlink j from its own chain
 
-  int isc = d_subcell_id(icell,j);
+  int isc = scratch_subcell_id(icell,j);
   int prev = -1;
-  int k = d_subcell_first(icell,isc);
+  int k = scratch_subcell_first(icell,isc);
   while (k != j) {
     prev = k;
-    k = d_subcell_next(icell,k);
+    k = scratch_subcell_next(icell,k);
   }
-  if (prev < 0) d_subcell_first(icell,isc) = d_subcell_next(icell,j);
-  else d_subcell_next(icell,prev) = d_subcell_next(icell,j);
-  d_subcell_count(icell,isc)--;
+  if (prev < 0) scratch_subcell_first(icell,isc) = scratch_subcell_next(icell,j);
+  else scratch_subcell_next(icell,prev) = scratch_subcell_next(icell,j);
+  scratch_subcell_count(icell,isc)--;
 
   // if j was the last particle there is nothing to relabel
 
@@ -1708,26 +1934,26 @@ void CollideVSSKokkos::unbin_one_subcell(int icell, int j, int np) const
 
   // unlink old index np, relink it under its new index j in sorted order
 
-  int jsc = d_subcell_id(icell,np);
+  int jsc = scratch_subcell_id(icell,np);
   prev = -1;
-  k = d_subcell_first(icell,jsc);
+  k = scratch_subcell_first(icell,jsc);
   while (k != np) {
     prev = k;
-    k = d_subcell_next(icell,k);
+    k = scratch_subcell_next(icell,k);
   }
-  if (prev < 0) d_subcell_first(icell,jsc) = d_subcell_next(icell,np);
-  else d_subcell_next(icell,prev) = d_subcell_next(icell,np);
+  if (prev < 0) scratch_subcell_first(icell,jsc) = scratch_subcell_next(icell,np);
+  else scratch_subcell_next(icell,prev) = scratch_subcell_next(icell,np);
 
   prev = -1;
-  k = d_subcell_first(icell,jsc);
+  k = scratch_subcell_first(icell,jsc);
   while (k >= 0 && k > j) {
     prev = k;
-    k = d_subcell_next(icell,k);
+    k = scratch_subcell_next(icell,k);
   }
-  d_subcell_next(icell,j) = k;
-  if (prev < 0) d_subcell_first(icell,jsc) = j;
-  else d_subcell_next(icell,prev) = j;
-  d_subcell_id(icell,j) = jsc;
+  scratch_subcell_next(icell,j) = k;
+  if (prev < 0) scratch_subcell_first(icell,jsc) = j;
+  else scratch_subcell_next(icell,prev) = j;
+  scratch_subcell_id(icell,j) = jsc;
 }
 
 /* ----------------------------------------------------------------------
@@ -1742,7 +1968,7 @@ KOKKOS_INLINE_FUNCTION
 int CollideVSSKokkos::find_nn_subcell(rand_type &rand_gen, int i, int np, int icell,
                                       int nsub, int nsubsq) const
 {
-  int isc = d_subcell_id(icell,i);
+  int isc = scratch_subcell_id(icell,i);
   int jexcl = -1;
   int j = -1;
   int jcand;
@@ -1751,21 +1977,21 @@ int CollideVSSKokkos::find_nn_subcell(rand_type &rand_gen, int i, int np, int ic
   // if that partner most recently collided with I, pick a different one,
   //   else fall thru to shell search for next-nearest partner
 
-  int scount = d_subcell_count(icell,isc);
+  int scount = scratch_subcell_count(icell,isc);
   if (scount >= 2) {
     do {
       jcand = static_cast<int> (scount*rand_gen.drand());
-      j = d_subcell_first(icell,isc);
-      while (jcand--) j = d_subcell_next(icell,j);
+      j = scratch_subcell_first(icell,isc);
+      while (jcand--) j = scratch_subcell_next(icell,j);
     } while (j == i);
 
-    if (d_nn_last_partner(icell,i) == j+1 && d_nn_last_partner(icell,j) == i+1) {
+    if (scratch_last_partner(icell,i) == j+1 && scratch_last_partner(icell,j) == i+1) {
       jexcl = j;
       if (scount > 2) {
         do {
           jcand = static_cast<int> (scount*rand_gen.drand());
-          j = d_subcell_first(icell,isc);
-          while (jcand--) j = d_subcell_next(icell,j);
+          j = scratch_subcell_first(icell,isc);
+          while (jcand--) j = scratch_subcell_next(icell,j);
         } while (j == i || j == jexcl);
       } else j = -1;
     }
@@ -1791,16 +2017,16 @@ int CollideVSSKokkos::find_nn_subcell(rand_type &rand_gen, int i, int np, int ic
       if (DIM == 2) {
         if (jbox-radius >= 0)
           for (int i2 = ilo; i2 <= ihi; i2++)
-            d_subcell_ring(icell,nring++) = (jbox-radius)*nsub + i2;
+            scratch_subcell_ring(icell,nring++) = (jbox-radius)*nsub + i2;
         if (jbox+radius < nsub)
           for (int i2 = ilo; i2 <= ihi; i2++)
-            d_subcell_ring(icell,nring++) = (jbox+radius)*nsub + i2;
+            scratch_subcell_ring(icell,nring++) = (jbox+radius)*nsub + i2;
         if (ibox-radius >= 0)
           for (int j2 = jlo; j2 <= jhi; j2++)
-            d_subcell_ring(icell,nring++) = j2*nsub + (ibox-radius);
+            scratch_subcell_ring(icell,nring++) = j2*nsub + (ibox-radius);
         if (ibox+radius < nsub)
           for (int j2 = jlo; j2 <= jhi; j2++)
-            d_subcell_ring(icell,nring++) = j2*nsub + (ibox+radius);
+            scratch_subcell_ring(icell,nring++) = j2*nsub + (ibox+radius);
       } else {
         int jflo = MAX(jbox-radius,0);
         int jfhi = MIN(jbox+radius,nsub-1);
@@ -1810,27 +2036,27 @@ int CollideVSSKokkos::find_nn_subcell(rand_type &rand_gen, int i, int np, int ic
         if (kbox-radius >= 0)
           for (int j2 = jflo; j2 <= jfhi; j2++)
             for (int i2 = ilo; i2 <= ihi; i2++)
-              d_subcell_ring(icell,nring++) = (kbox-radius)*nsubsq + j2*nsub + i2;
+              scratch_subcell_ring(icell,nring++) = (kbox-radius)*nsubsq + j2*nsub + i2;
         if (kbox+radius < nsub)
           for (int j2 = jflo; j2 <= jfhi; j2++)
             for (int i2 = ilo; i2 <= ihi; i2++)
-              d_subcell_ring(icell,nring++) = (kbox+radius)*nsubsq + j2*nsub + i2;
+              scratch_subcell_ring(icell,nring++) = (kbox+radius)*nsubsq + j2*nsub + i2;
         if (jbox-radius >= 0)
           for (int k2 = klo; k2 <= khi; k2++)
             for (int i2 = ilo; i2 <= ihi; i2++)
-              d_subcell_ring(icell,nring++) = k2*nsubsq + (jbox-radius)*nsub + i2;
+              scratch_subcell_ring(icell,nring++) = k2*nsubsq + (jbox-radius)*nsub + i2;
         if (jbox+radius < nsub)
           for (int k2 = klo; k2 <= khi; k2++)
             for (int i2 = ilo; i2 <= ihi; i2++)
-              d_subcell_ring(icell,nring++) = k2*nsubsq + (jbox+radius)*nsub + i2;
+              scratch_subcell_ring(icell,nring++) = k2*nsubsq + (jbox+radius)*nsub + i2;
         if (ibox-radius >= 0)
           for (int k2 = klo; k2 <= khi; k2++)
             for (int j2 = jlo; j2 <= jhi; j2++)
-              d_subcell_ring(icell,nring++) = k2*nsubsq + j2*nsub + (ibox-radius);
+              scratch_subcell_ring(icell,nring++) = k2*nsubsq + j2*nsub + (ibox-radius);
         if (ibox+radius < nsub)
           for (int k2 = klo; k2 <= khi; k2++)
             for (int j2 = jlo; j2 <= jhi; j2++)
-              d_subcell_ring(icell,nring++) = k2*nsubsq + j2*nsub + (ibox+radius);
+              scratch_subcell_ring(icell,nring++) = k2*nsubsq + j2*nsub + (ibox+radius);
       }
 
       // ncand = # of candidate partners in shell subcells
@@ -1838,37 +2064,37 @@ int CollideVSSKokkos::find_nn_subcell(rand_type &rand_gen, int i, int np, int ic
 
       int ncand = 0;
       for (int mm = 0; mm < nring; mm++)
-        ncand += d_subcell_count(icell,d_subcell_ring(icell,mm));
+        ncand += scratch_subcell_count(icell,scratch_subcell_ring(icell,mm));
       if (!ncand) continue;
 
       // select random particle from all candidates in shell
 
       jcand = static_cast<int> (ncand*rand_gen.drand());
-      int jsc = d_subcell_ring(icell,0);
+      int jsc = scratch_subcell_ring(icell,0);
       for (int mm = 0; mm < nring; mm++) {
-        jsc = d_subcell_ring(icell,mm);
-        if (jcand < d_subcell_count(icell,jsc)) break;
-        jcand -= d_subcell_count(icell,jsc);
+        jsc = scratch_subcell_ring(icell,mm);
+        if (jcand < scratch_subcell_count(icell,jsc)) break;
+        jcand -= scratch_subcell_count(icell,jsc);
       }
-      j = d_subcell_first(icell,jsc);
-      while (jcand--) j = d_subcell_next(icell,j);
+      j = scratch_subcell_first(icell,jsc);
+      while (jcand--) j = scratch_subcell_next(icell,j);
 
       // if partner most recently collided with I:
       // pick a different one from shell if it has others,
       //   else expand search to next shell for next-nearest partner
 
-      if (d_nn_last_partner(icell,i) == j+1 && d_nn_last_partner(icell,j) == i+1) {
+      if (scratch_last_partner(icell,i) == j+1 && scratch_last_partner(icell,j) == i+1) {
         jexcl = j;
         if (ncand > 1) {
           do {
             jcand = static_cast<int> (ncand*rand_gen.drand());
             for (int mm = 0; mm < nring; mm++) {
-              jsc = d_subcell_ring(icell,mm);
-              if (jcand < d_subcell_count(icell,jsc)) break;
-              jcand -= d_subcell_count(icell,jsc);
+              jsc = scratch_subcell_ring(icell,mm);
+              if (jcand < scratch_subcell_count(icell,jsc)) break;
+              jcand -= scratch_subcell_count(icell,jsc);
             }
-            j = d_subcell_first(icell,jsc);
-            while (jcand--) j = d_subcell_next(icell,j);
+            j = scratch_subcell_first(icell,jsc);
+            while (jcand--) j = scratch_subcell_next(icell,j);
           } while (j == jexcl);
         } else {
           j = -1;
@@ -1926,6 +2152,7 @@ void CollideVSSKokkos::collisions_group(COLLIDE_REDUCE &reduce)
   GridKokkos* grid_kk = (GridKokkos*) grid;
   grid_kk->sync(Device,CINFO_MASK);
   d_plist = grid_kk->d_plist;
+  d_particle_list = grid_kk->particle_list();
 
   // allocate per-cell group scratch arrays
   // d_glist holds plist indices laid out group-contiguous per cell
@@ -1986,9 +2213,11 @@ void CollideVSSKokkos::collisions_group(COLLIDE_REDUCE &reduce)
     maxcellcount = particle_kk->get_maxcellcount();
     int maxcellcount_extra = maxcellcount*extra_factor;
     if (d_plist.extent(1) < maxcellcount_extra) {
+      d_particle_list = {};
       d_plist = {};
       Kokkos::resize(grid_kk->d_plist,nglocal,maxcellcount_extra);
       d_plist = grid_kk->d_plist;
+      d_particle_list = grid_kk->particle_list();
       grow_group_lists();
     }
 
@@ -2093,9 +2322,11 @@ void CollideVSSKokkos::collisions_group(COLLIDE_REDUCE &reduce)
       maxcellcount = h_maxcellcount();
       particle_kk->set_maxcellcount(maxcellcount);
       if (d_plist.extent(1) < maxcellcount) {
+        d_particle_list = {};
         d_plist = {};
         Kokkos::resize(grid_kk->d_plist,nglocal,maxcellcount);
         d_plist = grid_kk->d_plist;
+        d_particle_list = grid_kk->particle_list();
         grow_group_lists();
       }
 
@@ -2134,6 +2365,7 @@ void CollideVSSKokkos::collisions_group(COLLIDE_REDUCE &reduce)
   //   and reused instead.  (d_particles and d_plist are references into
   //   other classes' allocations, so those are still dropped.)
 
+  d_particle_list = {};
   d_plist = {};
 }
 
@@ -2146,7 +2378,8 @@ void CollideVSSKokkos::operator()(TagCollideCollisionsGroup< NEARCP, GASTALLY, A
 
 template < int NEARCP, int GASTALLY, int ATOMIC_REDUCTION >
 KOKKOS_INLINE_FUNCTION
-void CollideVSSKokkos::operator()(TagCollideCollisionsGroup< NEARCP, GASTALLY, ATOMIC_REDUCTION >, const int &icell, COLLIDE_REDUCE &reduce) const {
+void CollideVSSKokkos::operator()(TagCollideCollisionsGroup< NEARCP, GASTALLY, ATOMIC_REDUCTION >, const int &cell, COLLIDE_REDUCE &reduce) const {
+  const std::size_t icell = cell;
   // once any cell has raised d_retry the whole pass is going to be rolled
   //   back and re-run, so the remaining cells should not do a full reacting
   //   pass whose results are only going to be discarded.  the other four
@@ -2167,7 +2400,7 @@ void CollideVSSKokkos::operator()(TagCollideCollisionsGroup< NEARCP, GASTALLY, A
 
   for (int g = 0; g < ngroups; g++) d_gcount(icell,g) = 0;
   for (int n = 0; n < np; n++) {
-    const int isp = d_particles[d_plist(icell,n)].ispecies;
+    const int isp = d_particles[cell_particle(d_particle_list,icell,n)].ispecies;
     addgroup_kk(icell,d_species2group[isp],n);
   }
 
@@ -2236,8 +2469,8 @@ void CollideVSSKokkos::operator()(TagCollideCollisionsGroup< NEARCP, GASTALLY, A
         const int ii = d_glist(icell,ig,i);
         const int jj = d_glist(icell,jg,j);
 
-        Particle::OnePart* ipart = &d_particles[d_plist(icell,ii)];
-        Particle::OnePart* jpart = &d_particles[d_plist(icell,jj)];
+        Particle::OnePart* ipart = &d_particles[cell_particle(d_particle_list,icell,ii)];
+        Particle::OnePart* jpart = &d_particles[cell_particle(d_particle_list,icell,jj)];
 
         // test if collision actually occurs
 
@@ -2264,7 +2497,7 @@ void CollideVSSKokkos::operator()(TagCollideCollisionsGroup< NEARCP, GASTALLY, A
           else {
             int k = np * rand_gen.drand();
             while (k == ii || k == jj) k = np * rand_gen.drand();
-            recomb_part3 = &d_particles[d_plist(icell,k)];
+            recomb_part3 = &d_particles[cell_particle(d_particle_list,icell,k)];
             recomb_species = recomb_part3->ispecies;
             recomb_density = np * fnum / volume;
           }
@@ -2333,7 +2566,7 @@ void CollideVSSKokkos::operator()(TagCollideCollisionsGroup< NEARCP, GASTALLY, A
         } else {
           const int ndelete = Kokkos::atomic_fetch_add(&d_ndelete(),1);
           if (ndelete < d_dellist.extent(0)) {
-            d_dellist(ndelete) = d_plist(icell,jj);
+            d_dellist(ndelete) = cell_particle(d_particle_list,icell,jj);
           } else {
             d_retry() = 1;
             d_maxdelete() += DELTADELETE;
@@ -2347,7 +2580,7 @@ void CollideVSSKokkos::operator()(TagCollideCollisionsGroup< NEARCP, GASTALLY, A
           //   through the reverse map, as Collide does with p2g
 
           np--;
-          d_plist(icell,jj) = d_plist(icell,np);
+          cell_particle(d_particle_list,icell,jj) = cell_particle(d_particle_list,icell,np);
           if (jj < np) {
             const int mg = d_p2g(icell,np,0);
             const int mk = d_p2g(icell,np,1);
@@ -2379,7 +2612,7 @@ void CollideVSSKokkos::operator()(TagCollideCollisionsGroup< NEARCP, GASTALLY, A
                 if (ig != jg) d_nn_jgroup(icell,n) = 0;
               }
             }
-            d_plist(icell,np) = index_kpart;
+            cell_particle(d_particle_list,icell,np) = index_kpart;
             addgroup_kk(icell,newgroup,np);
             np++;
           } else {
@@ -2441,6 +2674,7 @@ void CollideVSSKokkos::collisions_group_ambipolar(COLLIDE_REDUCE &reduce)
   GridKokkos* grid_kk = (GridKokkos*) grid;
   grid_kk->sync(Device,CINFO_MASK);
   d_plist = grid_kk->d_plist;
+  d_particle_list = grid_kk->particle_list();
 
   // allocate per-cell group scratch arrays (see collisions_group)
   // one region per group, each able to hold the whole cell: a reaction can
@@ -2502,9 +2736,11 @@ void CollideVSSKokkos::collisions_group_ambipolar(COLLIDE_REDUCE &reduce)
 
     int maxcellcount_extra = maxcellcount*extra_factor;
     if (d_plist.extent(1) < maxcellcount_extra) {
+      d_particle_list = {};
       d_plist = {};
       Kokkos::resize(grid_kk->d_plist,nglocal,maxcellcount_extra);
       d_plist = grid_kk->d_plist;
+      d_particle_list = grid_kk->particle_list();
       grow_group_lists();
     }
 
@@ -2649,9 +2885,11 @@ void CollideVSSKokkos::collisions_group_ambipolar(COLLIDE_REDUCE &reduce)
       maxcellcount = h_maxcellcount();
       particle_kk->set_maxcellcount(maxcellcount);
       if (d_plist.extent(1) < maxcellcount) {
+        d_particle_list = {};
         d_plist = {};
         Kokkos::resize(grid_kk->d_plist,nglocal,maxcellcount);
         d_plist = grid_kk->d_plist;
+        d_particle_list = grid_kk->particle_list();
         grow_group_lists();
       }
 
@@ -2689,6 +2927,7 @@ void CollideVSSKokkos::collisions_group_ambipolar(COLLIDE_REDUCE &reduce)
   particle_kk->modify(Device,PARTICLE_MASK|CUSTOM_MASK);
 
   d_particles = t_particle_1d(); // destroy reference to reduce memory use
+  d_particle_list = {};
   d_plist = {};
 }
 
@@ -2701,7 +2940,8 @@ void CollideVSSKokkos::operator()(TagCollideCollisionsGroupAmbipolar< GASTALLY, 
 
 template < int GASTALLY, int ATOMIC_REDUCTION >
 KOKKOS_INLINE_FUNCTION
-void CollideVSSKokkos::operator()(TagCollideCollisionsGroupAmbipolar< GASTALLY, ATOMIC_REDUCTION >, const int &icell, COLLIDE_REDUCE &reduce) const {
+void CollideVSSKokkos::operator()(TagCollideCollisionsGroupAmbipolar< GASTALLY, ATOMIC_REDUCTION >, const int &cell, COLLIDE_REDUCE &reduce) const {
+  const std::size_t icell = cell;
   if (d_retry()) return;
 
   int np = grid_kk_copy.obj.d_cellcount[icell];
@@ -2729,7 +2969,7 @@ void CollideVSSKokkos::operator()(TagCollideCollisionsGroupAmbipolar< GASTALLY, 
 
   int nelectron = 0;
   for (int n = 0; n < np; n++) {
-    const int ip = d_plist(icell,n);
+    const int ip = cell_particle(d_particle_list,icell,n);
     const int isp = d_particles[ip].ispecies;
     addgroup_kk(icell,d_species2group[isp],n);
 
@@ -2811,10 +3051,10 @@ void CollideVSSKokkos::operator()(TagCollideCollisionsGroupAmbipolar< GASTALLY, 
         const int ii = d_glist(icell,aig,i);
         const int jj = (ajg == egroup) ? -1 : d_glist(icell,ajg,j);
 
-        Particle::OnePart* ipart = &d_particles[d_plist(icell,ii)];
+        Particle::OnePart* ipart = &d_particles[cell_particle(d_particle_list,icell,ii)];
         Particle::OnePart* jpart;
         if (ajg == egroup) jpart = &d_elist(icell,j);
-        else jpart = &d_particles[d_plist(icell,jj)];
+        else jpart = &d_particles[cell_particle(d_particle_list,icell,jj)];
 
         // test if collision actually occurs
 
@@ -2837,7 +3077,7 @@ void CollideVSSKokkos::operator()(TagCollideCollisionsGroupAmbipolar< GASTALLY, 
           else {
             int k = np * rand_gen.drand();
             while (k == ii || k == jj) k = np * rand_gen.drand();
-            recomb_part3 = &d_particles[d_plist(icell,k)];
+            recomb_part3 = &d_particles[cell_particle(d_particle_list,icell,k)];
             recomb_species = recomb_part3->ispecies;
             recomb_density = np * fnum / volume;
           }
@@ -2892,10 +3132,10 @@ void CollideVSSKokkos::operator()(TagCollideCollisionsGroupAmbipolar< GASTALLY, 
         // must do now before the group reset below can break out of the loop
 
         if (ajg == egroup)
-          ambi_reset_kokkos(d_plist(icell,ii),-1,jspecies,index_kpart,
+          ambi_reset_kokkos(cell_particle(d_particle_list,icell,ii),-1,jspecies,index_kpart,
                             ipart,jpart,kpart,d_ionambi);
         else
-          ambi_reset_kokkos(d_plist(icell,ii),d_plist(icell,jj),jspecies,index_kpart,
+          ambi_reset_kokkos(cell_particle(d_particle_list,icell,ii),cell_particle(d_particle_list,icell,jj),jspecies,index_kpart,
                             ipart,jpart,kpart,d_ionambi);
 
         // ipart may now belong to a different group
@@ -2917,7 +3157,7 @@ void CollideVSSKokkos::operator()(TagCollideCollisionsGroupAmbipolar< GASTALLY, 
 
           if (newgroup != egroup) {
             if (np < int(d_plist.extent(1))) {
-              d_plist(icell,np) = index_kpart;
+              cell_particle(d_particle_list,icell,np) = index_kpart;
               addgroup_kk(icell,newgroup,np);
               np++;
             } else {
@@ -3015,7 +3255,7 @@ void CollideVSSKokkos::operator()(TagCollideCollisionsGroupAmbipolar< GASTALLY, 
             d_gcount(icell,egroup)--;
 
             if (np < int(d_plist.extent(1))) {
-              d_plist(icell,np) = index;
+              cell_particle(d_particle_list,icell,np) = index;
               addgroup_kk(icell,newgroup,np);
               np++;
             } else {
@@ -3044,7 +3284,7 @@ void CollideVSSKokkos::operator()(TagCollideCollisionsGroupAmbipolar< GASTALLY, 
 
           const int ndelete = Kokkos::atomic_fetch_add(&d_ndelete(),1);
           if (ndelete < int(d_dellist.extent(0))) {
-            d_dellist(ndelete) = d_plist(icell,jj);
+            d_dellist(ndelete) = cell_particle(d_particle_list,icell,jj);
           } else {
             d_retry() = 1;
             d_maxdelete() += DELTADELETE;
@@ -3055,7 +3295,7 @@ void CollideVSSKokkos::operator()(TagCollideCollisionsGroupAmbipolar< GASTALLY, 
           delgroup_kk(icell,ajg,j);
 
           np--;
-          d_plist(icell,jj) = d_plist(icell,np);
+          cell_particle(d_particle_list,icell,jj) = cell_particle(d_particle_list,icell,np);
           if (jj < np) {
             const int mg = d_p2g(icell,np,0);
             const int mk = d_p2g(icell,np,1);
@@ -3086,7 +3326,7 @@ void CollideVSSKokkos::operator()(TagCollideCollisionsGroupAmbipolar< GASTALLY, 
 
   int melectron = 0;
   for (int n = 0; n < np; n++) {
-    const int i = d_plist(icell,n);
+    const int i = cell_particle(d_particle_list,icell,n);
     if (d_ionambi[i]) {
       if (melectron < nelectron) {
         Particle::OnePart* ep = &d_elist(icell,melectron);
@@ -3129,6 +3369,7 @@ void CollideVSSKokkos::collisions_one_ambipolar(COLLIDE_REDUCE &reduce)
   GridKokkos* grid_kk = (GridKokkos*) grid;
   grid_kk->sync(Device,CINFO_MASK);
   d_plist = grid_kk->d_plist;
+  d_particle_list = grid_kk->particle_list();
 
   copymode = 1;
 
@@ -3177,9 +3418,11 @@ void CollideVSSKokkos::collisions_one_ambipolar(COLLIDE_REDUCE &reduce)
 
     int maxcellcount_extra = maxcellcount*extra_factor;
     if (d_plist.extent(1) < maxcellcount_extra) {
+      d_particle_list = {};
       d_plist = {};
       Kokkos::resize(grid_kk->d_plist,nglocal,maxcellcount_extra);
       d_plist = grid_kk->d_plist;
+      d_particle_list = grid_kk->particle_list();
     }
 
     bigint nlocal_extra = static_cast<bigint> (particle->nlocal*extra_factor);
@@ -3326,9 +3569,11 @@ void CollideVSSKokkos::collisions_one_ambipolar(COLLIDE_REDUCE &reduce)
       maxcellcount = h_maxcellcount();
       particle_kk->set_maxcellcount(maxcellcount);
       if (d_plist.extent(1) < maxcellcount) {
+        d_particle_list = {};
         d_plist = {};
         Kokkos::resize(grid_kk->d_plist,nglocal,maxcellcount);
         d_plist = grid_kk->d_plist;
+        d_particle_list = grid_kk->particle_list();
       }
 
       auto nlocal_new = h_nlocal();
@@ -3361,6 +3606,7 @@ void CollideVSSKokkos::collisions_one_ambipolar(COLLIDE_REDUCE &reduce)
   particle_kk->modify(Device,PARTICLE_MASK|CUSTOM_MASK);
 
   d_particles = t_particle_1d(); // destroy reference to reduce memory use
+  d_particle_list = {};
   d_plist = {};
 }
 
@@ -3396,15 +3642,15 @@ void CollideVSSKokkos::operator()(TagCollideCollisionsOneAmbipolar< GASTALLY, AT
 
   int nelectron = 0;
   for (i = 0; i < np; i++) {
-    if (d_ionambi[d_plist(icell,i)]) {
-      p = &d_particles[d_plist(icell,i)];
+    if (d_ionambi[cell_particle(d_particle_list,icell,i)]) {
+      p = &d_particles[cell_particle(d_particle_list,icell,i)];
       ep = &d_elist(icell,nelectron);
       // memcpy(ep,p,nbytes);
       *ep = *p;
       //memcpy(ep->v,d_velambi[d_plist(icell,i)],3*sizeof(double));
-      ep->v[0] = d_velambi(d_plist(icell,i),0);
-      ep->v[1] = d_velambi(d_plist(icell,i),1);
-      ep->v[2] = d_velambi(d_plist(icell,i),2);
+      ep->v[0] = d_velambi(cell_particle(d_particle_list,icell,i),0);
+      ep->v[1] = d_velambi(cell_particle(d_particle_list,icell,i),1);
+      ep->v[2] = d_velambi(cell_particle(d_particle_list,icell,i),2);
       ep->ispecies = ambispecies;
       nelectron++;
     }
@@ -3440,9 +3686,9 @@ void CollideVSSKokkos::operator()(TagCollideCollisionsOneAmbipolar< GASTALLY, AT
 
     // ipart,jpart = heavy particles or electrons
 
-    if (i < np) ipart = &d_particles[d_plist(icell,i)];
+    if (i < np) ipart = &d_particles[cell_particle(d_particle_list,icell,i)];
     else ipart = &d_elist(icell,i-np);
-    if (j < np) jpart = &d_particles[d_plist(icell,j)];
+    if (j < np) jpart = &d_particles[cell_particle(d_particle_list,icell,j)];
     else jpart = &d_elist(icell,j-np);
 
     // check for e/e pair
@@ -3492,7 +3738,7 @@ void CollideVSSKokkos::operator()(TagCollideCollisionsOneAmbipolar< GASTALLY, AT
         //react->recomb_part3 = &particles[plist[k]];
         //react->recomb_species = react->recomb_part3->ispecies;
         //react->recomb_density = np * update->fnum / volume;
-        recomb_part3 = &d_particles[d_plist(icell,k)];
+        recomb_part3 = &d_particles[cell_particle(d_particle_list,icell,k)];
         recomb_species = recomb_part3->ispecies;
         recomb_density = np * fnum / volume;
       }
@@ -3550,9 +3796,9 @@ void CollideVSSKokkos::operator()(TagCollideCollisionsOneAmbipolar< GASTALLY, AT
     // first reset ionambi if kpart was added since ambi_reset() uses it
 
     if (jspecies == ambispecies)
-      ambi_reset_kokkos(d_plist(icell,i),-1,jspecies,index_kpart,ipart,jpart,kpart,d_ionambi);
+      ambi_reset_kokkos(cell_particle(d_particle_list,icell,i),-1,jspecies,index_kpart,ipart,jpart,kpart,d_ionambi);
     else
-      ambi_reset_kokkos(d_plist(icell,i),d_plist(icell,j),jspecies,index_kpart,ipart,jpart,kpart,d_ionambi);
+      ambi_reset_kokkos(cell_particle(d_particle_list,icell,i),cell_particle(d_particle_list,icell,j),jspecies,index_kpart,ipart,jpart,kpart,d_ionambi);
 
     // if kpart created:
     // particles and custom data structs may have been realloced by kpart
@@ -3563,7 +3809,7 @@ void CollideVSSKokkos::operator()(TagCollideCollisionsOneAmbipolar< GASTALLY, AT
     if (kpart) {
       if (kpart->ispecies != ambispecies) {
         if (np < d_plist.extent(1)) {
-          d_plist(icell,np++) = index_kpart;
+          cell_particle(d_particle_list,icell,np++) = index_kpart;
         } else {
           d_retry() = 1;
           d_maxcellcount() += DELTACELLCOUNT;
@@ -3650,7 +3896,7 @@ void CollideVSSKokkos::operator()(TagCollideCollisionsOneAmbipolar< GASTALLY, AT
         nelectron--;
 
         if (np < d_plist.extent(1)) {
-          d_plist(icell,np++) = index;
+          cell_particle(d_particle_list,icell,np++) = index;
         } else {
           d_retry() = 1;
           d_maxcellcount() += DELTACELLCOUNT;
@@ -3669,14 +3915,14 @@ void CollideVSSKokkos::operator()(TagCollideCollisionsOneAmbipolar< GASTALLY, AT
     } else if (!jpart) {
       int ndelete = Kokkos::atomic_fetch_add(&d_ndelete(),1);
       if (ndelete < d_dellist.extent(0)) {
-        d_dellist(ndelete) = d_plist(icell,j);
+        d_dellist(ndelete) = cell_particle(d_particle_list,icell,j);
       } else {
         d_retry() = 1;
         d_maxdelete() += DELTADELETE;
         rand_pool.free_state(rand_gen);
         return;
       }
-      d_plist(icell,j) = d_plist(icell,np-1);
+      cell_particle(d_particle_list,icell,j) = cell_particle(d_particle_list,icell,np-1);
       np--;
     }
 
@@ -3695,7 +3941,7 @@ void CollideVSSKokkos::operator()(TagCollideCollisionsOneAmbipolar< GASTALLY, AT
 
   int melectron = 0;
   for (int n = 0; n < np; n++) {
-    const int i = d_plist(icell,n);
+    const int i = cell_particle(d_particle_list,icell,n);
     if (d_ionambi[i]) {
       if (melectron < nelectron) {
         ep = &d_elist(icell,melectron);
@@ -3719,6 +3965,11 @@ void CollideVSSKokkos::operator()(TagCollideCollisionsOneAmbipolar< GASTALLY, AT
 KOKKOS_INLINE_FUNCTION
 double CollideVSSKokkos::attempt_collision_kokkos(int icell, int np, double volume, rand_type &rand_gen) const
 {
+ if (qk_csr_active) {
+   d_remain(icell,0,0) = d_qk_remain_after(icell);
+   return d_qk_nattempt(icell);
+ }
+
  double nattempt;
 
  // MCF scheme: attempt count is a Poisson variate whose mean is the
@@ -4602,7 +4853,7 @@ double CollideVSSKokkos::vibrel(int isp, double Ec) const
 ------------------------------------------------------------------------- */
 
 KOKKOS_INLINE_FUNCTION
-int CollideVSSKokkos::find_nn_group(rand_type &rand_gen, int icell, int i,
+int CollideVSSKokkos::find_nn_group(rand_type &rand_gen, std::size_t icell, int i,
                                     int ig, int jg, int ni, int nj) const
 {
   int jneigh;
@@ -4619,7 +4870,7 @@ int CollideVSSKokkos::find_nn_group(rand_type &rand_gen, int icell, int i,
 
   // thresh = distance particle I moves in this timestep
 
-  ipart = &d_particles[d_plist(icell,d_glist(icell,ig,i))];
+  ipart = &d_particles[cell_particle(d_particle_list,icell,d_glist(icell,ig,i))];
   double *vi = ipart->v;
   double *xi = ipart->x;
   double threshsq = dt*dt * (vi[0]*vi[0]+vi[1]*vi[1]+vi[2]*vi[2]);
@@ -4656,7 +4907,7 @@ int CollideVSSKokkos::find_nn_group(rand_type &rand_gen, int icell, int i,
     // if rsq <= threshsq, this J is collision partner
     // if rsq = smallest yet seen, this J is tentative collision partner
 
-    jpart = &d_particles[d_plist(icell,d_glist(icell,jg,j))];
+    jpart = &d_particles[cell_particle(d_particle_list,icell,d_glist(icell,jg,j))];
     xj = jpart->x;
     dx = xi[0] - xj[0];
     dy = xi[1] - xj[1];
@@ -4708,7 +4959,7 @@ int CollideVSSKokkos::find_nn(rand_type &rand_gen, int i, int np, int icell) con
 
   // thresh = distance particle I moves in this timestep
 
-  ipart = &d_particles[d_plist(icell,i)];
+  ipart = &d_particles[cell_particle(d_particle_list,icell,i)];
   double *vi = ipart->v;
   double *xi = ipart->x;
   double threshsq =  dt*dt * (vi[0]*vi[0]+vi[1]*vi[1]+vi[2]*vi[2]);
@@ -4732,7 +4983,7 @@ int CollideVSSKokkos::find_nn(rand_type &rand_gen, int i, int np, int icell) con
 
     // skip this J if I,J last collided with each other
 
-    if (d_nn_last_partner(icell,i) == j+1 && d_nn_last_partner(icell,j) == i+1) {
+    if (scratch_last_partner(icell,i) == j+1 && scratch_last_partner(icell,j) == i+1) {
       j++;
       if (j == np) j = 0;
       continue;
@@ -4744,7 +4995,7 @@ int CollideVSSKokkos::find_nn(rand_type &rand_gen, int i, int np, int icell) con
     // if rsq <= threshsq, this J is collision partner
     // if rsq = smallest yet seen, this J is tentative collision partner
 
-    jpart = &d_particles[d_plist(icell,j)];
+    jpart = &d_particles[cell_particle(d_particle_list,icell,j)];
     xj = jpart->x;
     dx = xi[0] - xj[0];
     dy = xi[1] - xj[1];
@@ -5136,20 +5387,103 @@ void CollideVSSKokkos::modified(ExecutionSpace space, unsigned int mask)
 
 /* ---------------------------------------------------------------------- */
 
+namespace {
+template<class View, class Flat>
+void qk_copy_vector(View view, Flat flat, std::size_t offset, int n, bool restore)
+{
+  Kokkos::parallel_for("Collide:QKCustomVectorBackup",Kokkos::RangePolicy<DeviceType>(0,n),
+    KOKKOS_LAMBDA(const int p) {
+      if (restore) view(p) = flat(offset+p);
+      else flat(offset+p) = view(p);
+    });
+}
+
+template<class View, class Flat>
+void qk_copy_array(View view, Flat flat, std::size_t offset, int n, int ncol, bool restore)
+{
+  Kokkos::parallel_for("Collide:QKCustomArrayBackup",Kokkos::RangePolicy<DeviceType>(0,n),
+    KOKKOS_LAMBDA(const int p) {
+      for (int k = 0; k < ncol; ++k) {
+        const std::size_t q = offset+std::size_t(p)*ncol+k;
+        if (restore) view(p,k) = flat(q);
+        else flat(q) = view(p,k);
+      }
+    });
+}
+}
+
+void CollideVSSKokkos::copy_qk_custom_backup(bool restore)
+{
+  auto pk = (ParticleKokkos*)particle;
+  pk->sync(Device,CUSTOM_MASK);
+  const int n = qk_backup_nlocal;
+  std::size_t ni = pk->custom_count(false,false), nf = pk->custom_count(true,false);
+  for (int m = 0; m < pk->custom_count(false,true); ++m) ni += pk->custom_columns(false,m);
+  for (int m = 0; m < pk->custom_count(true,true); ++m) nf += pk->custom_columns(true,m);
+  if (n && (ni > std::numeric_limits<std::size_t>::max()/sizeof(int)/n ||
+            nf > std::numeric_limits<std::size_t>::max()/sizeof(double)/n))
+    error->one(FLERR,"QK CSR custom backup size is too big");
+  if (!restore) {
+    grow_nr_collide_view(d_qk_custom_int_backup,"collide:qk_custom_int_backup",ni*n);
+    grow_nr_collide_view(d_qk_custom_float_backup,"collide:qk_custom_float_backup",nf*n);
+  }
+  std::size_t offset = 0;
+  for (int m = 0; m < pk->custom_count(false,false); ++m) {
+    qk_copy_vector(pk->k_eivec.view_host()[m].k_view.view_device(),
+                   d_qk_custom_int_backup,offset,n,restore);
+    offset += n;
+  }
+  for (int m = 0; m < pk->custom_count(false,true); ++m) {
+    qk_copy_array(pk->k_eiarray.view_host()[m].k_view.view_device(),
+                  d_qk_custom_int_backup,offset,n,pk->custom_columns(false,m),restore);
+    offset += std::size_t(n)*pk->custom_columns(false,m);
+  }
+  offset = 0;
+  for (int m = 0; m < pk->custom_count(true,false); ++m) {
+    qk_copy_vector(pk->k_edvec.view_host()[m].k_view.view_device(),
+                   d_qk_custom_float_backup,offset,n,restore);
+    offset += n;
+  }
+  for (int m = 0; m < pk->custom_count(true,true); ++m) {
+    qk_copy_array(pk->k_edarray.view_host()[m].k_view.view_device(),
+                  d_qk_custom_float_backup,offset,n,pk->custom_columns(true,m),restore);
+    offset += std::size_t(n)*pk->custom_columns(true,m);
+  }
+  if (restore) pk->modify(Device,CUSTOM_MASK);
+}
+
 void CollideVSSKokkos::backup()
 {
-  d_particles_backup = decltype(d_particles)(Kokkos::view_alloc("collide:particles_backup",Kokkos::WithoutInitializing),d_particles.extent(0));
-  d_plist_backup = decltype(d_plist)(Kokkos::view_alloc("collide:plist_backup",Kokkos::WithoutInitializing),d_plist.extent(0),d_plist.extent(1));
-  d_vremax_backup = decltype(d_vremax)(Kokkos::view_alloc("collide:vremax_backup",Kokkos::WithoutInitializing),d_vremax.extent(0),d_vremax.extent(1),d_vremax.extent(2));
-  d_remain_backup = decltype(d_remain)(Kokkos::view_alloc("collide:remain_backup",Kokkos::WithoutInitializing),d_remain.extent(0),d_remain.extent(1),d_remain.extent(2));
+  if (qk_csr_active) {
+    qk_backup_nlocal = particle->nlocal;
+    grow_nr_collide_view(d_particles_backup,"collide:particles_backup",qk_backup_nlocal);
+  } else
+    d_particles_backup = decltype(d_particles)(Kokkos::view_alloc("collide:particles_backup",Kokkos::WithoutInitializing),d_particles.extent(0));
+  // NR never changes the list. QK changes only appended slots; the original
+  // prefixes and capacity offsets remain immutable throughout a pass.
+  if (!d_particle_list.is_csr())
+    d_plist_backup = decltype(d_plist)(Kokkos::view_alloc("collide:plist_backup",Kokkos::WithoutInitializing),d_plist.extent(0),d_plist.extent(1));
+  if (!qk_csr_active || d_vremax_backup.extent(0) != d_vremax.extent(0) ||
+      d_vremax_backup.extent(1) != d_vremax.extent(1) ||
+      d_vremax_backup.extent(2) != d_vremax.extent(2))
+    d_vremax_backup = decltype(d_vremax)(Kokkos::view_alloc("collide:vremax_backup",Kokkos::WithoutInitializing),d_vremax.extent(0),d_vremax.extent(1),d_vremax.extent(2));
+  if (!qk_csr_active || d_remain_backup.extent(0) != d_remain.extent(0) ||
+      d_remain_backup.extent(1) != d_remain.extent(1) ||
+      d_remain_backup.extent(2) != d_remain.extent(2))
+    d_remain_backup = decltype(d_remain)(Kokkos::view_alloc("collide:remain_backup",Kokkos::WithoutInitializing),d_remain.extent(0),d_remain.extent(1),d_remain.extent(2));
 
   if (ambiflag) {
     d_ionambi_backup = decltype(d_ionambi)(Kokkos::view_alloc("collide:ionambi_backup",Kokkos::WithoutInitializing),d_ionambi.extent(0));
     d_velambi_backup = decltype(d_velambi)(Kokkos::view_alloc("collide:velambi_backup",Kokkos::WithoutInitializing),d_velambi.extent(0),d_velambi.extent(1));
   }
 
-  Kokkos::deep_copy(d_particles_backup,d_particles);
-  Kokkos::deep_copy(d_plist_backup,d_plist);
+  if (qk_csr_active) {
+    const auto valid = Kokkos::make_pair(0,qk_backup_nlocal);
+    Kokkos::deep_copy(Kokkos::subview(d_particles_backup,valid),
+                     Kokkos::subview(d_particles,valid));
+    copy_qk_custom_backup(false);
+  } else Kokkos::deep_copy(d_particles_backup,d_particles);
+  if (!d_particle_list.is_csr()) Kokkos::deep_copy(d_plist_backup,d_plist);
   Kokkos::deep_copy(d_vremax_backup,d_vremax);
   Kokkos::deep_copy(d_remain_backup,d_remain);
 
@@ -5176,12 +5510,24 @@ void CollideVSSKokkos::backup()
 void CollideVSSKokkos::restore()
 {
   ParticleKokkos* particle_kk = (ParticleKokkos*) particle;
-  Kokkos::deep_copy(particle_kk->k_particles.view_device(),d_particles_backup);
+  if (qk_csr_active) {
+    const auto valid = Kokkos::make_pair(0,qk_backup_nlocal);
+    Kokkos::deep_copy(Kokkos::subview(particle_kk->k_particles.view_device(),valid),
+                     Kokkos::subview(d_particles_backup,valid));
+    particle->nlocal = qk_backup_nlocal;
+    auto counts = ((GridKokkos*)grid)->d_cellcount;
+    Kokkos::deep_copy(Kokkos::subview(counts,Kokkos::make_pair(0,nglocal)),
+                     Kokkos::subview(d_qk_initial_count,Kokkos::make_pair(0,nglocal)));
+    copy_qk_custom_backup(true);
+  } else Kokkos::deep_copy(particle_kk->k_particles.view_device(),d_particles_backup);
   d_particles = particle_kk->k_particles.view_device();
 
   GridKokkos* grid_kk = (GridKokkos*) grid;
-  Kokkos::deep_copy(grid_kk->d_plist,d_plist_backup);
-  d_plist = grid_kk->d_plist;
+  if (!d_particle_list.is_csr()) {
+    Kokkos::deep_copy(grid_kk->d_plist,d_plist_backup);
+    d_plist = grid_kk->d_plist;
+    d_particle_list = grid_kk->particle_list();
+  }
 
   Kokkos::deep_copy(d_vremax,d_vremax_backup);
   Kokkos::deep_copy(d_remain,d_remain_backup);
@@ -5217,10 +5563,12 @@ void CollideVSSKokkos::restore()
 
   // deallocate references to reduce memory use
 
-  d_particles_backup = {};
-  d_plist_backup = {};
-  d_vremax_backup = {};
-  d_remain_backup = {};
+  if (!qk_csr_active) {
+    d_particles_backup = {};
+    d_plist_backup = {};
+    d_vremax_backup = {};
+    d_remain_backup = {};
+  }
 
   if (ambiflag) {
     d_ionambi_backup = {};

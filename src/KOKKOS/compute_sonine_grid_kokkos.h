@@ -22,6 +22,7 @@ ComputeStyle(sonine/grid/kk,ComputeSonineGridKokkos)
 #define SPARTA_COMPUTE_SONINE_GRID_KOKKOS_H
 
 #include "compute_sonine_grid.h"
+#include "cell_particle_list_kokkos.h"
 #include "kokkos_base.h"
 #include "kokkos_type.h"
 
@@ -92,7 +93,7 @@ class ComputeSonineGridKokkos : public ComputeSonineGrid, public KokkosBase {
   DAT::t_int_2d d_s2g;
 
   DAT::t_int_1d d_cellcount;
-  DAT::t_int_2d d_plist;
+  CellParticleListKokkos d_plist;
 
   DAT::tdual_int_1d k_which;
   DAT::tdual_int_1d k_moment;

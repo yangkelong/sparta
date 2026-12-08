@@ -22,6 +22,7 @@ ComputeStyle(grid/kk,ComputeGridKokkos)
 #define SPARTA_COMPUTE_GRID_KOKKOS_H
 
 #include "compute_grid.h"
+#include "cell_particle_list_kokkos.h"
 #include "kokkos_base.h"
 #include "kokkos_type.h"
 
@@ -116,7 +117,7 @@ class ComputeGridKokkos : public ComputeGrid, public KokkosBase {
   DAT::t_int_2d d_s2g;
 
   DAT::t_int_1d d_cellcount;
-  DAT::t_int_2d d_plist;
+  CellParticleListKokkos d_plist;
 
   DAT::tdual_int_1d k_unique;
   DAT::t_int_1d d_unique;

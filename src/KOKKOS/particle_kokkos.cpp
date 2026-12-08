@@ -23,6 +23,7 @@
 #include "comm.h"
 #include "mixture.h"
 #include "collide.h"
+#include "collide_vss_kokkos.h"
 #include "random_mars.h"
 #include "random_knuth.h"
 #include "memory_kokkos.h"
@@ -266,7 +267,7 @@ void ParticleKokkos::operator()(TagParticleCompressReactions, const int &i) cons
 
 void ParticleKokkos::sort_kokkos()
 {
-  sorted_kk = 1;
+  sorted_kk = 0;
   int reorder_scheme = COPYPARTICLELIST;
 
   // FIXEDMEMORY reorder temporarily disabled due to bug on GPUs
@@ -284,6 +285,20 @@ void ParticleKokkos::sort_kokkos()
 
   ngrid = grid->nlocal;
   GridKokkos* grid_kk = (GridKokkos*)grid;
+  const auto collide_kk = dynamic_cast<CollideVSSKokkos*>(collide);
+  const bool use_csr = collide_kk && collide_kk->use_csr_particle_list();
+
+  d_particle_list = {};
+  d_plist = {};
+  if (use_csr && grid_kk->d_plist.data()) {
+    Kokkos::fence();
+    grid_kk->d_plist = {};
+  } else if (!use_csr && grid_kk->d_plist_offsets.data()) {
+    Kokkos::fence();
+    grid_kk->d_plist_offsets = {};
+    grid_kk->d_plist_ids = {};
+    d_csr_cursor = {};
+  }
   d_cellcount = grid_kk->d_cellcount;
   d_plist = grid_kk->d_plist;
 
@@ -293,86 +308,94 @@ void ParticleKokkos::sort_kokkos()
     d_cellcount = grid_kk->d_cellcount;
   }
 
-  Kokkos::deep_copy(d_cellcount,0);
-
-  // maxcellcount tracks the per-cell count that has to fit, not the capacity
-  // that is allocated for it: CollideVSSKokkos sizes d_plist to
-  // maxcellcount*react_extra, so folding the extent back in here would make
-  // the next collide multiply its own padding again, growing d_plist by that
-  // factor every timestep.  the binning kernel bounds against the extent
-  // instead, so an allocation wider than maxcellcount is still used in full
-
-  // pre-size before the binning pass, so the resize path below is only reached
-  // when a cell needs more than this seed.  the resize path is itself
-  // measurement-driven -- d_resize carries the largest count any cell actually
-  // needed -- so a wrong seed costs one retry, not a wrong capacity
-
-  // read the layout off d_plist itself, so changing its type in grid_kokkos.h
-  // cannot silently leave the padding above sized for the other layout
-
-  const bool cell_contiguous =
-    std::is_same<decltype(d_plist)::array_layout,Kokkos::LayoutLeft>::value;
-
-  maxcellcount =
-    MAX(maxcellcount,cellcount_target(0,nlocal,ngrid,cell_contiguous));
-
-  if (ngrid > int(d_plist.extent(0)) || maxcellcount > int(d_plist.extent(1))) {
-    d_plist = {};
-    MemKK::realloc_kokkos(grid_kk->d_plist,"particle:plist",ngrid,maxcellcount);
-    d_plist = grid_kk->d_plist;
-  }
+  Kokkos::deep_copy(Kokkos::subview(d_cellcount,Kokkos::make_pair(0,ngrid)),0);
 
   this->sync(Device,PARTICLE_MASK);
   d_particles = k_particles.view_device();
 
   if (reorder_flag && reorder_scheme == COPYPARTICLELIST) {
-    if (d_particles.extent(0) > d_offsets_part.extent(0)) {
+    if (d_particles.extent(0) > d_offsets_part.extent(0))
       MemKK::realloc_kokkos(d_offsets_part,"particle:offsets_part",d_particles.extent(0));
-    }
   }
 
-  // icell = global cell the particle is in
+  if (use_csr) {
+    sort_csr(reorder_flag);
+  } else {
 
-  // Cannot grow a Kokkos view in a parallel loop, so
-  //  if the capacity of the list is exceeded, count the size
-  //  needed, reallocate on the host, and then
-  //  repeat the parallel loop again
+    // maxcellcount tracks the per-cell count that has to fit, not the capacity
+    // that is allocated for it: CollideVSSKokkos sizes d_plist to
+    // maxcellcount*react_extra, so folding the extent back in here would make
+    // the next collide multiply its own padding again, growing d_plist by that
+    // factor every timestep.  the binning kernel bounds against the extent
+    // instead, so an allocation wider than maxcellcount is still used in full
 
-  int resize = 1;
-  while (resize) {
-    resize = 0;
+    // pre-size before the binning pass, so the resize path below is only reached
+    // when a cell needs more than this seed.  the resize path is itself
+    // measurement-driven -- d_resize carries the largest count any cell actually
+    // needed -- so a wrong seed costs one retry, not a wrong capacity
 
-    copymode = 1;
-    if (sparta->kokkos->need_atomics) {
-      if (reorder_flag && reorder_scheme == COPYPARTICLELIST)
-        Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType, TagParticleSort<1,1> >(0,nlocal),*this);
-      else
-        Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType, TagParticleSort<1,0> >(0,nlocal),*this);
-    } else {
-      if (reorder_flag && reorder_scheme == COPYPARTICLELIST)
-        Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType, TagParticleSort<0,1> >(0,nlocal),*this);
-      else
-        Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType, TagParticleSort<0,0> >(0,nlocal),*this);
-    }
-    copymode = 0;
+    // read the layout off d_plist itself, so changing its type in grid_kokkos.h
+    // cannot silently leave the padding above sized for the other layout
 
-    Kokkos::deep_copy(h_resize,d_resize);
-    resize = h_resize();
+    const bool cell_contiguous =
+      std::is_same<decltype(d_plist)::array_layout,Kokkos::LayoutLeft>::value;
 
-    if (resize) {
-      Kokkos::deep_copy(d_cellcount,0);
+    maxcellcount =
+      MAX(maxcellcount,cellcount_target(0,nlocal,ngrid,cell_contiguous));
 
-      // grow with headroom, not to exactly what this step needed
-
-      maxcellcount =
-        MAX(cellcount_target(resize,nlocal,ngrid,cell_contiguous),
-            static_cast<int> (maxcellcount*CELLCOUNT_GROWTH));
-
+    if (ngrid > int(d_plist.extent(0)) || maxcellcount > int(d_plist.extent(1))) {
       d_plist = {};
       MemKK::realloc_kokkos(grid_kk->d_plist,"particle:plist",ngrid,maxcellcount);
       d_plist = grid_kk->d_plist;
+    }
 
-      Kokkos::deep_copy(d_resize,0);
+    d_particle_list = grid_kk->particle_list();
+
+    // icell = global cell the particle is in
+
+    // Cannot grow a Kokkos view in a parallel loop, so
+    //  if the capacity of the list is exceeded, count the size
+    //  needed, reallocate on the host, and then
+    //  repeat the parallel loop again
+
+    int resize = 1;
+    while (resize) {
+      resize = 0;
+
+      copymode = 1;
+      if (sparta->kokkos->need_atomics) {
+        if (reorder_flag && reorder_scheme == COPYPARTICLELIST)
+          Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType, TagParticleSort<1,1> >(0,nlocal),*this);
+        else
+          Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType, TagParticleSort<1,0> >(0,nlocal),*this);
+      } else {
+        if (reorder_flag && reorder_scheme == COPYPARTICLELIST)
+          Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType, TagParticleSort<0,1> >(0,nlocal),*this);
+        else
+          Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType, TagParticleSort<0,0> >(0,nlocal),*this);
+      }
+      copymode = 0;
+
+      Kokkos::deep_copy(h_resize,d_resize);
+      resize = h_resize();
+
+      if (resize) {
+        Kokkos::deep_copy(d_cellcount,0);
+
+        // grow with headroom, not to exactly what this step needed
+
+        maxcellcount =
+          MAX(cellcount_target(resize,nlocal,ngrid,cell_contiguous),
+              static_cast<int> (maxcellcount*CELLCOUNT_GROWTH));
+
+        d_particle_list = {};
+        d_plist = {};
+        MemKK::realloc_kokkos(grid_kk->d_plist,"particle:plist",ngrid,maxcellcount);
+        d_plist = grid_kk->d_plist;
+        d_particle_list = grid_kk->particle_list();
+
+        Kokkos::deep_copy(d_resize,0);
+      }
     }
   }
 
@@ -501,7 +524,64 @@ void ParticleKokkos::sort_kokkos()
   }
 
   d_particles = t_particle_1d(); // destroy reference to reduce memory use
+  d_particle_list = {};
   d_plist = {};
+  sorted_kk = 1;
+}
+
+/* ----------------------------------------------------------------------
+   Rebuild compact cell segments without reallocating stable-size buffers.
+   The logical offsets change after movement; their storage and the flat
+   particle index pool persist. Counts and local slots remain 32-bit.
+------------------------------------------------------------------------- */
+
+void ParticleKokkos::sort_csr(int reorder_flag)
+{
+  auto grid_kk = (GridKokkos*) grid;
+  auto ensure_capacity = [](auto &view, std::size_t need, const char *label) {
+    const std::size_t old = view.extent(0);
+    if (old < need) {
+      const std::size_t capacity = MAX(need,old + old/5);
+      MemKK::realloc_kokkos(view,label,capacity);
+    }
+  };
+  ensure_capacity(grid_kk->d_plist_offsets,std::size_t(ngrid)+1,"particle:csr_offsets");
+  ensure_capacity(grid_kk->d_plist_ids,std::size_t(nlocal),"particle:csr_ids");
+  ensure_capacity(d_csr_cursor,std::size_t(ngrid),"particle:csr_cursor");
+  d_particle_list = grid_kk->particle_list();
+
+  const auto counts = d_cellcount;
+  const auto particles = d_particles;
+  const auto offsets = grid_kk->d_plist_offsets;
+  const auto ids = grid_kk->d_plist_ids;
+  const auto cursor = d_csr_cursor;
+  const auto particle_slots = d_offsets_part;
+  const bool atomics = sparta->kokkos->need_atomics;
+  const int ncells = ngrid;
+
+  Kokkos::parallel_for("Particle::csr_count",Kokkos::RangePolicy<DeviceType>(0,nlocal),
+    KOKKOS_LAMBDA(const int p) {
+      const int c = particles[p].icell;
+      if (atomics) Kokkos::atomic_inc(&counts[c]);
+      else ++counts[c];
+    });
+  if (ncells) {
+    Kokkos::parallel_scan("Particle::csr_offsets",Kokkos::RangePolicy<DeviceType>(0,ncells),
+      KOKKOS_LAMBDA(const int c, std::size_t &sum, const bool final) {
+        if (final) offsets(c) = sum;
+        sum += static_cast<std::size_t>(counts[c]);
+        if (final && c == ncells-1) offsets(c+1) = sum;
+      });
+  } else Kokkos::deep_copy(Kokkos::subview(offsets,0),std::size_t(0));
+
+  Kokkos::deep_copy(Kokkos::subview(cursor,Kokkos::make_pair(0,ncells)),0);
+  Kokkos::parallel_for("Particle::csr_scatter",Kokkos::RangePolicy<DeviceType>(0,nlocal),
+    KOKKOS_LAMBDA(const int p) {
+      const int c = particles[p].icell;
+      const int slot = atomics ? Kokkos::atomic_fetch_add(&cursor[c],1) : cursor[c]++;
+      ids(offsets(c)+static_cast<std::size_t>(slot)) = p;
+      if (reorder_flag) particle_slots[p] = slot;
+    });
 }
 
 KOKKOS_INLINE_FUNCTION
@@ -511,9 +591,9 @@ void ParticleKokkos::operator()(TagCopyParticleReorderDestinations, const int ic
   //  (location in d_particles where particle is moving)
   for (int j = 0; j < d_cellcount[icell]; j++) {
     if (final) {
-      const int iparticle = d_plist(icell,j);
+      const int iparticle = cell_particle(d_particle_list,icell,j);
       d_particles[iparticle].icell = m_fill;
-      d_plist(icell,j) = m_fill; // the new plist after reordering
+      cell_particle(d_particle_list,icell,j) = m_fill; // the new plist after reordering
     }
     m_fill++;
   }
@@ -571,7 +651,7 @@ KOKKOS_INLINE_FUNCTION
 void ParticleKokkos::operator()(TagSetIcellFromPlist, const int &icell) const
 {
   for (int j = 0; j < d_cellcount[icell]; j++) {
-    const int iparticle = d_plist(icell,j);
+    const int iparticle = cell_particle(d_particle_list,icell,j);
     d_particles[iparticle].icell = icell;
   }
 }
@@ -592,7 +672,7 @@ void ParticleKokkos::operator()(TagParticleSort<NEED_ATOMICS,REORDER_FLAG>, cons
   if (j >= int(d_plist.extent(1)))
     d_resize() = MAX(d_resize(),j+1);
   else {
-    d_plist(icell,j) = i;
+    cell_particle(d_particle_list,icell,j) = i;
 
     if (REORDER_FLAG)
       d_offsets_part[i] = j;
@@ -604,7 +684,7 @@ void ParticleKokkos::operator()(TagParticleReorder_COPYPARTICLELIST1, const int 
 {
   if (final) {
     for (int j = 0; j < d_cellcount[icell]; j++) {
-      const int iparticle = d_plist(icell,j);
+      const int iparticle = cell_particle(d_particle_list,icell,j);
       d_sorted_id[m_fill++] = iparticle;
     }
   } else
@@ -619,7 +699,7 @@ void ParticleKokkos::operator()(TagParticleReorder_COPYPARTICLELIST2, const int 
   d_sorted[offset] = particle_i;
   const int icell = particle_i.icell;
   const int j = d_offsets_part[iparticle];
-  d_plist(icell,j) = offset;
+  cell_particle(d_particle_list,icell,j) = offset;
 }
 
 /* ----------------------------------------------------------------------
@@ -1131,6 +1211,7 @@ bigint ParticleKokkos::memory_usage()
   bytes += MemKK::memory_usage(d_sorted);
   bytes += MemKK::memory_usage(d_sorted_id);
   bytes += MemKK::memory_usage(d_offsets_part);
+  bytes += MemKK::memory_usage(d_csr_cursor);
 
   return bytes;
 }

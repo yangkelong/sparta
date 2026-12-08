@@ -21,10 +21,13 @@ CollideStyle(vss/kk,CollideVSSKokkos)
 #ifndef SPARTA_COLLIDE_VSS_KOKKOS_H
 #define SPARTA_COLLIDE_VSS_KOKKOS_H
 
+#include <cstddef>
+
 #include "collide_vss.h"
 #include "collide_vss_kokkos.h"
 #include "particle_kokkos.h"
 #include "grid_kokkos.h"
+#include "cell_particle_list_kokkos.h"
 #include "react_tce_kokkos.h"
 #include "react_qk_kokkos.h"
 #include "react_tce_qk_kokkos.h"
@@ -88,6 +91,17 @@ class CollideVSSKokkos : public CollideVSS {
   void collisions();
   void sync(ExecutionSpace, unsigned int);
   void modified(ExecutionSpace, unsigned int);
+
+  bool use_qk_csr_particle_list() const;
+  bool use_csr_particle_list() const
+  { return (!react && ngroups == 1 && !ambiflag) || use_qk_csr_particle_list(); }
+
+  // Called once after the majorant reset, before any collision mutates state.
+  // Public for NVCC extended lambdas.
+  void prepare_qk_csr();
+
+  // NVCC extended lambdas require their enclosing member to be public.
+  template < int DIM > void grow_nr_subcell_views();
 
 #ifndef SPARTA_KOKKOS_EXACT
   Kokkos::Random_XorShift64_Pool<DeviceType> rand_pool;
@@ -232,6 +246,7 @@ class CollideVSSKokkos : public CollideVSS {
   t_particle_1d d_particles;
   t_species_1d_const d_species;
   DAT::t_int_2d d_plist;
+  CellParticleListKokkos d_particle_list;
 
   // group collision scratch (ngroups > 1)
   DAT::t_int_1d d_species2group;
@@ -269,10 +284,12 @@ class CollideVSSKokkos : public CollideVSS {
   //   index a later random draw lands on, so any deviation diverges from the
   //   host rather than merely reordering
 
-  // the group counts live in d_gcount(icell,*), so icell is all these need
+  // Use a wide cell index in group scratch views: Kokkos computes the
+  // linear offset in the common type of the indices, and the product of
+  // the cell and slot extents may exceed INT_MAX even when each fits in int.
 
   KOKKOS_INLINE_FUNCTION
-  void addgroup_kk(const int icell, const int igroup, const int pindex) const
+  void addgroup_kk(const std::size_t icell, const int igroup, const int pindex) const
   {
     const int ng = d_gcount(icell,igroup);
     d_glist(icell,igroup,ng) = pindex;
@@ -282,7 +299,7 @@ class CollideVSSKokkos : public CollideVSS {
   }
 
   KOKKOS_INLINE_FUNCTION
-  void delgroup_kk(const int icell, const int igroup, const int i) const
+  void delgroup_kk(const std::size_t icell, const int igroup, const int i) const
   {
     const int ng = d_gcount(icell,igroup);
     if (i < ng-1) {
@@ -386,6 +403,79 @@ class CollideVSSKokkos : public CollideVSS {
   DAT::t_int_2d d_subcell_next;
   DAT::t_int_2d d_subcell_ring;
 
+  // Nonreacting single-group scratch owns flat, reusable allocations. The
+  // particle arrays use the current particle-list offsets; subcell arrays
+  // have a separate scan because their lengths count subcells, not particles.
+  DAT::t_int_1d d_nr_last_partner, d_nr_subcell_id, d_nr_subcell_next;
+  DAT::t_int_1d d_nr_subcell_count, d_nr_subcell_first, d_nr_subcell_ring;
+  Kokkos::View<std::size_t*,DeviceType> d_nr_subcell_offset;
+
+  // QK uses a fixed, generic birth bound: at most one new record per
+  // scheduled attempt. No species names or reaction-file assumptions.
+  int qk_csr_active;
+  std::size_t qk_csr_slots;
+  DAT::t_int_1d d_qk_nattempt, d_qk_initial_count;
+  DAT::t_float_1d d_qk_remain_after;
+  Kokkos::View<std::size_t*,DeviceType> d_qk_offsets;
+  DAT::t_int_1d d_qk_ids;
+  int qk_backup_nlocal;
+  DAT::t_int_1d d_qk_custom_int_backup;
+  DAT::t_float_1d d_qk_custom_float_backup;
+  void copy_qk_custom_backup(bool restore);
+  void release_qk_csr();
+
+  void release_nr_scratch();
+  void release_nr_subcell_scratch();
+  void grow_nr_partner_view();
+
+  KOKKOS_INLINE_FUNCTION
+  int &scratch_last_partner(std::size_t cell, int slot) const
+  {
+    if (d_particle_list.is_csr())
+      return d_nr_last_partner(d_particle_list.offsets(cell) + slot);
+    return d_nn_last_partner(cell,slot);
+  }
+
+  KOKKOS_INLINE_FUNCTION
+  int &scratch_subcell_id(std::size_t cell, int slot) const
+  {
+    if (d_particle_list.is_csr())
+      return d_nr_subcell_id(d_particle_list.offsets(cell) + slot);
+    return d_subcell_id(cell,slot);
+  }
+
+  KOKKOS_INLINE_FUNCTION
+  int &scratch_subcell_next(std::size_t cell, int slot) const
+  {
+    if (d_particle_list.is_csr())
+      return d_nr_subcell_next(d_particle_list.offsets(cell) + slot);
+    return d_subcell_next(cell,slot);
+  }
+
+  KOKKOS_INLINE_FUNCTION
+  int &scratch_subcell_count(std::size_t cell, int subcell) const
+  {
+    if (d_particle_list.is_csr())
+      return d_nr_subcell_count(d_nr_subcell_offset(cell) + subcell);
+    return d_subcell_count(cell,subcell);
+  }
+
+  KOKKOS_INLINE_FUNCTION
+  int &scratch_subcell_first(std::size_t cell, int subcell) const
+  {
+    if (d_particle_list.is_csr())
+      return d_nr_subcell_first(d_nr_subcell_offset(cell) + subcell);
+    return d_subcell_first(cell,subcell);
+  }
+
+  KOKKOS_INLINE_FUNCTION
+  int &scratch_subcell_ring(std::size_t cell, int entry) const
+  {
+    if (d_particle_list.is_csr())
+      return d_nr_subcell_ring(d_nr_subcell_offset(cell) + entry);
+    return d_subcell_ring(cell,entry);
+  }
+
   template < int DIM >
   KOKKOS_INLINE_FUNCTION
   void rebin_subcell(int, int, int, const double *, const double *) const;
@@ -453,7 +543,7 @@ class CollideVSSKokkos : public CollideVSS {
   void grow_group_lists();
 
   KOKKOS_INLINE_FUNCTION
-  int find_nn_group(rand_type &, int, int, int, int, int, int) const;
+  int find_nn_group(rand_type &, std::size_t, int, int, int, int, int) const;
 
   void backup();
   void restore();

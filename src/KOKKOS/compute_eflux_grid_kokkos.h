@@ -22,6 +22,7 @@ ComputeStyle(eflux/grid/kk,ComputeEFluxGridKokkos)
 #define SPARTA_COMPUTE_EFLUX_GRID_KOKKOS_H
 
 #include "compute_eflux_grid.h"
+#include "cell_particle_list_kokkos.h"
 #include "kokkos_base.h"
 #include "kokkos_type.h"
 
@@ -73,7 +74,7 @@ class ComputeEFluxGridKokkos : public ComputeEFluxGrid, public KokkosBase {
   DAT::t_int_2d d_s2g;
 
   DAT::t_int_1d d_cellcount;
-  DAT::t_int_2d d_plist;
+  CellParticleListKokkos d_plist;
 
   DAT::tdual_int_1d k_unique;
   DAT::t_int_1d d_unique;

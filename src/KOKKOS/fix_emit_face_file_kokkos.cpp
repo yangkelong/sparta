@@ -268,6 +268,10 @@ void FixEmitFaceFileKokkos::flatten_region()
 
 void FixEmitFaceFileKokkos::perform_task()
 {
+  // Sorting may have reallocated CSR storage since the last insertion.
+  // Drop the borrowed Particle image before any kernel copies this fix.
+  particle_kk_copy.reset();
+
   // the non-Kokkos perform_task_*() read update->dt into a local, leaving the
   //   class member dt (frozen at init) for subsonic_inflow().  keep that
   //   split so a run with fix dt/reset behaves identically
@@ -783,7 +787,7 @@ void FixEmitFaceFileKokkos::subsonic_grid()
   GridKokkos* grid_kk = (GridKokkos*) grid;
   grid_kk->sync(Device,CINFO_MASK);
   d_cinfo = grid_kk->k_cinfo.view_device();
-  d_plist = grid_kk->d_plist;
+  d_plist = grid_kk->particle_list();
   d_cellcount = grid_kk->d_cellcount;
 
   k_tasks.sync_device();
@@ -862,7 +866,7 @@ void FixEmitFaceFileKokkos::operator()(TagFixEmitFaceFile_subsonic_grid,
 #else
   for (int n = 0; n < np; n++) {
 #endif
-    const int ip = d_plist(icell,n);
+    const int ip = cell_particle(d_plist,icell,n);
     const int ispecies = d_particles[ip].ispecies;
     const double mass = d_species_all[ispecies].mass;
     const double *v = d_particles[ip].v;
